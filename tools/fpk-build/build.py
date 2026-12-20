@@ -567,11 +567,17 @@ def _stub_payload() -> None:
 def stage_assemble(ctx: dict) -> None:
     if ctx.get("stub"):
         _stub_payload()
-    elif not PAYLOAD_DIR.exists() or not any(PAYLOAD_DIR.iterdir()):
-        raise BuildError("payload missing; run fetch/verify/build-ui first")
+    elif not (ctx.get("source_dir") and ctx.get("dist_dir")):
+        # 只有"重新组装 payload 所需的上游产物不在"时才要求旧 payload 已存在
+        # （例如单独 --stage assemble 依赖之前跑过 fetch/build-ui）。
+        if not PAYLOAD_DIR.exists() or not any(PAYLOAD_DIR.iterdir()):
+            raise BuildError("payload missing; run fetch/verify/build-ui first")
 
     # Real payload assembly (skip in stub mode).
     if not ctx.get("stub"):
+        # 全新 clone / CI 首次构建时 build/（含 payload/）还不存在：payload 正是
+        # 下面这段从 source_dir/dist_dir 组装的，不能再要求它预先存在。
+        PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
         host_src = ctx["source_dir"] / "app" / "host"
         for part in ("host", "node", "control"):
             target = PAYLOAD_DIR / part
