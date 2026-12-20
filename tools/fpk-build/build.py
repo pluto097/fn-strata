@@ -943,6 +943,19 @@ def stage_smoke(ctx: dict) -> None:
             if not shim_ready:
                 failures.append("shim did not listen")
             else:
+                # 无尾斜杠的精确前缀必须 302 到目录形式（否则相对资源 404 → 黑屏）
+                import http.client
+                conn = http.client.HTTPConnection("127.0.0.1", shim_port, timeout=5)
+                conn.request("GET", GATEWAY_PREFIX)
+                r = conn.getresponse()
+                loc = r.getheader("location", "")
+                r.read()
+                conn.close()
+                if not (r.status == 302 and loc == GATEWAY_PREFIX + "/"):
+                    failures.append(f"prefix without trailing slash: expected 302 -> "
+                                    f"{GATEWAY_PREFIX}/, got {r.status} location={loc!r}")
+                else:
+                    log(f"  GET {GATEWAY_PREFIX} (no slash) -> 302 {loc} OK")
                 status, body = _http_probe(
                     f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/")
                 log(f"  GET {GATEWAY_PREFIX}/ via shim -> {status}")

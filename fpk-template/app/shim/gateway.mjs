@@ -132,6 +132,14 @@ const server = http.createServer((req, res) => {
     const q = req.url.indexOf('?');
     const pathname = q === -1 ? req.url : req.url.slice(0, q);
     const search = q === -1 ? '' : req.url.slice(q);
+    // fnOS 桌面入口 url 不带尾斜杠（/app/strata）。UI 以 --base=./ 构建，
+    // 相对资源（./assets/*）在 /app/strata（无斜杠）下会以 /app/ 为基准解析
+    // → 前缀外 404 → 黑屏。精确匹配前缀时 302 到带斜杠的目录形式。
+    if (pathname === PREFIX) {
+      res.writeHead(302, { location: PREFIX + '/' + search });
+      res.end();
+      return;
+    }
     const stripped = stripPrefix(pathname);
     // 网关只会转发前缀下的请求；本地 TCP 模式下允许无前缀直达（便于调试）。
     const targetPath = stripped === null ? req.url : stripped + search;
