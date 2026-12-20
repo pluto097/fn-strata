@@ -2,14 +2,14 @@
 /**
  * Strata for fnOS — 统一网关适配器（gateway shim）
  *
- * fnOS 统一网关把 /app/strata/* 的请求转发到本应用的 Unix Socket
+ * fnOS 统一网关把 /app/fn-strata/* 的请求转发到本应用的 Unix Socket
  * （${TRIM_APPDEST}/app.sock），但 Strata 官方 UI 以根路径设计
  * （/assets/*、/api/*、/icons/*）。本适配器做三件事，使官方 UI
  * 零源码修改地运行在网关前缀之下：
  *
- *   1. 剥掉 /app/strata 前缀，把请求反代到 App Host（127.0.0.1:8791）；
+ *   1. 剥掉 /app/fn-strata 前缀，把请求反代到 App Host（127.0.0.1:8791）；
  *   2. 对 text/html 响应注入两行运行时配置：
- *        window.__STRATA_HOST__ = '/app/strata'
+ *        window.__STRATA_HOST__ = '/app/fn-strata'
  *      （官方 UI 的 src/lib/client.ts 原生支持该基址变量），以及一个
  *      fetch/EventSource/URL 前缀补丁，覆盖散落的根绝对路径调用；
  *   3. 其余响应（JS/CSS/图片/SSE/上传）原样流式直通，不缓冲。
@@ -24,7 +24,7 @@
  *   --socket / GATEWAY_SOCKET   Unix socket 路径（默认 ${TRIM_APPDEST}/app.sock）
  *   --tcp    PORT               改为 TCP 监听（仅本地测试用）
  *   --target HOST:PORT / STRATA_PORT  上游 App Host（默认 127.0.0.1:${STRATA_PORT:-8791}）
- *   --prefix / GATEWAY_PREFIX   网关前缀（默认 /app/strata，与 app/ui/config 一致）
+ *   --prefix / GATEWAY_PREFIX   网关前缀（默认 /app/fn-strata，与 app/ui/config 一致）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -49,7 +49,7 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 
-const PREFIX = String(args.prefix || process.env.GATEWAY_PREFIX || '/app/strata')
+const PREFIX = String(args.prefix || process.env.GATEWAY_PREFIX || '/app/fn-strata')
   .replace(/\/+$/, '');
 if (!/^\/[A-Za-z0-9_\-/.]*$/.test(PREFIX) || PREFIX.includes('//')) {
   console.error(`[strata-gateway] invalid prefix: ${PREFIX}`);
@@ -90,7 +90,7 @@ const ADAPTER =
   `var of=window.fetch;if(of){window.fetch=function(i,init){` +
   `if(typeof i==="string")i=fixUrl(i);` +
   `else if(typeof URL==="function"&&i instanceof URL)i=fixUrl(i.href);` +
-  // 官方 UI 的 needsToken() 只认根路径 /api/，网关前缀下（/app/strata/api/）永不
+  // 官方 UI 的 needsToken() 只认根路径 /api/，网关前缀下（/app/fn-strata/api/）永不
   // 匹配、不会加 x-strata-token，导致一切变更请求 403 bad-token。这里按前缀补上。
   `var m=String((init&&init.method)||(i&&typeof i.method==="string"?i.method:"GET")).toUpperCase();` +
   `if(m!=="GET"&&m!=="HEAD"&&m!=="OPTIONS"){` +
@@ -105,6 +105,19 @@ const ADAPTER =
   `}}catch(e){}}}` +
   `return of.call(this,i,init);};}` +
   `var oe=window.EventSource;if(oe){window.EventSource=function(u,init){return new oe(fixUrl(typeof u==="string"?u:String(u)),init);};}` +
+  // 「飞牛应用设置」按钮：按需 import 官方 fnOS JS SDK（dist/vendor/trim-web-app.js，
+  // @trimjs/web-app）调 openAppSetting() 打开 fnOS 的应用设置页（模型目录 / 授权目录）。
+  `var stBtn=function(){if(document.getElementById("strata-fnos-settings"))return;` +
+  `var b=document.createElement("button");b.id="strata-fnos-settings";b.type="button";b.textContent="飞牛应用设置";` +
+  `b.title="在 fnOS 应用设置中设置模型目录、授权目录";` +
+  `b.style.cssText="position:fixed;right:12px;bottom:12px;z-index:2147483000;padding:6px 12px;border-radius:999px;border:1px solid rgba(127,127,127,.5);background:rgba(22,26,29,.85);color:#eef1f3;font-size:12px;line-height:1.4;cursor:pointer;opacity:.85";` +
+  `b.onmouseenter=function(){b.style.opacity="1";};b.onmouseleave=function(){b.style.opacity=".85";};` +
+  `b.onclick=function(){b.disabled=true;b.textContent="正在打开…";` +
+  `import("./vendor/trim-web-app.js").then(function(m){return new m.TrimApp().openAppSetting();})` +
+  `.then(function(){b.disabled=false;b.textContent="飞牛应用设置";})` +
+  `.catch(function(e){b.disabled=false;b.textContent="飞牛应用设置";alert("无法打开 fnOS 应用设置："+(e&&e.message||e));});};` +
+  `document.body.appendChild(b);};` +
+  `if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",stBtn);else stBtn();` +
   `})();</script>`;
 
 function injectAdapter(html) {
@@ -146,8 +159,8 @@ const server = http.createServer((req, res) => {
     const q = req.url.indexOf('?');
     const pathname = q === -1 ? req.url : req.url.slice(0, q);
     const search = q === -1 ? '' : req.url.slice(q);
-    // fnOS 桌面入口 url 不带尾斜杠（/app/strata）。UI 以 --base=./ 构建，
-    // 相对资源（./assets/*）在 /app/strata（无斜杠）下会以 /app/ 为基准解析
+    // fnOS 桌面入口 url 不带尾斜杠（/app/fn-strata）。UI 以 --base=./ 构建，
+    // 相对资源（./assets/*）在 /app/fn-strata（无斜杠）下会以 /app/ 为基准解析
     // → 前缀外 404 → 黑屏。精确匹配前缀时 302 到带斜杠的目录形式。
     if (pathname === PREFIX) {
       res.writeHead(302, { location: PREFIX + '/' + search });

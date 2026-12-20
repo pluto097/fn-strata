@@ -3,28 +3,28 @@
 #
 # 双进程模型：
 #   1. gateway shim（app/shim/gateway.mjs）：监听统一网关 Unix Socket
-#      ${TRIM_APPDEST}/app.sock，剥掉 /app/strata 前缀后反代到 App Host，
+#      ${TRIM_APPDEST}/app.sock，剥掉 /app/fn-strata 前缀后反代到 App Host，
 #      并对 HTML 注入 __STRATA_HOST__ 基址（官方 UI 零源码修改跑在网关下）。
 #   2. Strata App Host（官方构件，无头模式）：
-#      node ${TRIM_APPDEST}/strata/host/server/index.mjs --dist .../dist
+#      node ${TRIM_APPDEST}/fn-strata/host/server/index.mjs --dist .../dist
 #      监听 127.0.0.1/0.0.0.0:${TRIM_SERVICE_PORT}，同时服务 UI、NAS 内网
 #      端口入口（http://NAS:8791）与 OpenAI 兼容 /v1 API（编码工具直连）。
 # 数据目录全部通过 TRIM_* 与 XDG/STRATA_* 环境变量定位，不硬编码路径。
 set -u
 
-APP_NAME="strata"
+APP_NAME="fn-strata"
 LOG_FILE="${TRIM_PKGVAR}/host.log"
 HOST_PID_FILE="${TRIM_PKGVAR}/host.pid"
 SHIM_PID_FILE="${TRIM_PKGVAR}/shim.pid"
 ENV_FILE="${TRIM_PKGETC}/strata.env"
 # 注意：fpk 中 app/ 目录的内容安装后直接解包到 target 根目录（TRIM_APPDEST），
-# 因此载荷路径是 ${TRIM_APPDEST}/strata/...（不带 app/ 前缀）。
-STRATA_DIR="${TRIM_APPDEST}/strata"
+# 因此载荷路径是 ${TRIM_APPDEST}/fn-strata/...（不带 app/ 前缀）。
+STRATA_DIR="${TRIM_APPDEST}/fn-strata"
 SHIM_FILE="${TRIM_APPDEST}/shim/gateway.mjs"
 HOST_ENTRY="${STRATA_DIR}/host/server/index.mjs"
 DIST_DIR="${STRATA_DIR}/host/dist"
 SOCKET_PATH="${TRIM_APPDEST}/app.sock"
-GATEWAY_PREFIX="/app/strata"   # 必须与 app/ui/config 的 gatewayPrefix 一致
+GATEWAY_PREFIX="/app/fn-strata"   # 必须与 app/ui/config 的 gatewayPrefix 一致
 READY_TIMEOUT=90
 STOP_TIMEOUT=120
 
@@ -90,8 +90,18 @@ setup_env() {
   export PATH="${STRATA_DIR}/node:${STRATA_DIR}/node/bin:${PATH}"
   export STRATA_PORT="${TRIM_SERVICE_PORT:-8791}"
   export STRATA_BIND="0.0.0.0"
-  export STRATA_APP_VERSION="${TRIM_APPVER:-dev}"
+  # 应用版本以官方 Strata 版本为准（PAYLOAD-VERSION 的 strata_version）：
+  # Control 的 app_version_key 把带 "-N" 的当预发布（< feed 的正式版），
+  # 若用 TRIM_APPVER（如 0.2.35-4）会被误判“有新版 Strata”；而 fpk 没有桌面
+  # shell 的 Tauri 更新桥（appUpdater=null），点了也装不了 app → 提示永不消失。
+  local payload_ver=""
+  if [ -f "${STRATA_DIR}/PAYLOAD-VERSION" ]; then
+    payload_ver="$(sed -n 's/^strata_version=//p' "${STRATA_DIR}/PAYLOAD-VERSION" | head -n 1)"
+  fi
+  export STRATA_APP_VERSION="${payload_ver:-${TRIM_APPVER:-dev}}"
   export STRATA_PACKAGED="1"
+  # 模型默认目录：数据共享卷（fn-strata/data/models）；strata.env 可覆盖。
+  export STRATA_MODELS_DIR="${data_share}/models"
   # 真实引擎模式：models/catalog 只认 STRATA_REAL_ENGINE（STRATA_PACKAGED 仅影响
   # inference 层）。不设则 host 跑演示模式——引擎目录给演示变体、横幅提示
   # "set STRATA_REAL_ENGINE=1"。NAS 真实部署必须开启。
@@ -235,7 +245,7 @@ status_app() {
   probe_ready || return 3
   # shim 状态仅记录，不作为失败条件（端口入口仍可用）
   if ! shim_pid > /dev/null; then
-    log_msg "WARNING: gateway shim not running; /app/strata 网关入口不可用（端口入口正常）"
+    log_msg "WARNING: gateway shim not running; /app/fn-strata 网关入口不可用（端口入口正常）"
   fi
   return 0
 }

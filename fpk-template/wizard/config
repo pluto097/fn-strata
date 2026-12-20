@@ -1,0 +1,23 @@
+[
+  {
+    "stepTitle": "Strata 模型存储",
+    "items": [
+      {
+        "type": "text",
+        "field": "wizard_models_dir",
+        "label": "模型存储目录（绝对路径）",
+        "initValue": "",
+        "rules": [
+          {
+            "pattern": "^/.*$",
+            "message": "请输入以 / 开头的绝对路径，例如 /vol1/1000/StrataModels；留空表示不修改。"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "留空 = 不修改（默认目录 /vol1/@appshare/fn-strata/data/models）。目录需已存在且可被 Strata 应用用户写入；若使用应用数据卷之外的目录，请先在应用设置的「授权目录」中添加它。保存后应用会自动重启并切换到该目录（不会移动已有模型文件）。"
+      }
+    ]
+  }
+]

@@ -57,7 +57,14 @@ FPK_ROOT = BUILD_DIR / "fpk-root"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
 NODE_DIST = "https://nodejs.org/dist"
 USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
-GATEWAY_PREFIX = "/app/strata"
+GATEWAY_PREFIX = "/app/fn-strata"
+# 载荷目录 / 产物名沿用新的 appname（fn-strata）：避免与旧的 "strata" 应用冲突。
+APPNAME = "fn-strata"
+# 官方 fnOS JS SDK（用于 openAppSetting 按钮）与官方应用图标。
+WEB_APP_SDK_VERSION = "0.7.0"
+WEB_APP_SDK_SRI = ("sha512-Kdn6g3tQU7oZK1Q6lUWcWuc5rMaRjCb+dkzyfXmhfx0GixheONt30+"
+                   "H+/H1XM6KN/eyZ2U1kJo+HI9CVdhoRSA==")
+OFFICIAL_ICON_NAME = "strata-app-icon.png"
 
 
 class BuildError(RuntimeError):
@@ -144,6 +151,14 @@ def resolve_version(pins: dict, args) -> str:
     if not version:
         raise BuildError("could not resolve the latest Strata version from latest.json")
     return version
+
+
+def _sri_matches(path: Path, sri: str) -> bool:
+    """Check a file against an npm-style sha512 SRI string."""
+    import base64
+    got = "sha512-" + base64.b64encode(
+        hashlib.sha512(Path(path).read_bytes()).digest()).decode()
+    return got == sri
 
 
 # --------------------------------------------------------------------------
@@ -259,6 +274,28 @@ def stage_fetch(ctx: dict) -> None:
         log(f"cached: {node_path.relative_to(REPO_ROOT)}")
     ctx["node_path"] = node_path
 
+    # 5) 官方 fnOS JS SDK（@trimjs/web-app）：用于“打开应用设置”按钮。
+    sdk_path = CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz"
+    if not sdk_path.exists() or ctx["force_download"]:
+        log(f"download @trimjs/web-app {WEB_APP_SDK_VERSION} (fnOS JS SDK)")
+        http_get(f"https://registry.npmjs.org/@trimjs/web-app/-/web-app-"
+                 f"{WEB_APP_SDK_VERSION}.tgz", sdk_path)
+    else:
+        log(f"cached: {sdk_path.relative_to(REPO_ROOT)}")
+    if not _sri_matches(sdk_path, WEB_APP_SDK_SRI):
+        raise BuildError("fnOS SDK tarball integrity mismatch (npm sha512)")
+    ctx["sdk_path"] = sdk_path
+
+    # 6) 官方应用图标（Tauri icons/icon.png，同一 tag）：fnOS 包图标/入口图标源。
+    icon_path = meta / OFFICIAL_ICON_NAME
+    if not icon_path.exists() or ctx["force_download"]:
+        log("download official app icon (app/desktop/src-tauri/icons/icon.png)")
+        http_get(f"https://raw.githubusercontent.com/Niko1221/Strata/refs/tags/"
+                 f"v{version}/app/desktop/src-tauri/icons/icon.png", icon_path)
+    else:
+        log(f"cached: {icon_path.relative_to(REPO_ROOT)}")
+    ctx["icon_path"] = icon_path
+
 
 # --------------------------------------------------------------------------
 # Stage: verify
@@ -303,10 +340,116 @@ def stage_verify(ctx: dict) -> None:
                          f"(expected {ctx['node_digest']})")
     log("  OK (recorded digest)")
 
+    sdk = ctx.get("sdk_path") or (CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz")
+    if not Path(sdk).exists() or not _sri_matches(Path(sdk), WEB_APP_SDK_SRI):
+        raise BuildError("fnOS SDK tarball missing or integrity mismatch")
+    log(f"@trimjs/web-app {WEB_APP_SDK_VERSION}: integrity OK (npm sha512)")
+
+    icon = ctx.get("icon_path") or (CACHE_DIR / "meta" / OFFICIAL_ICON_NAME)
+    if not Path(icon).exists():
+        raise BuildError("official app icon missing (run fetch)")
+    log(f"official app icon: sha256={vr.sha256_file(Path(icon))[:16]}…")
+
 
 # --------------------------------------------------------------------------
 # Stage: build-ui
 # --------------------------------------------------------------------------
+
+
+# dist 里硬编码的根绝对资源路径家族：它们在 DOM 里加载（<use href>、<img>、
+# Audio…），不经过 window.fetch，所以网关前缀下的 fetch 补丁覆盖不到。
+_ROOT_ABS_ASSET = re.compile(
+    r"""(["'`(])/(icons/|brand/|examples/|strata-done-sound\.wav)""")
+
+
+def _rewrite_root_absolute_assets(dist: Path) -> int:
+    """把 dist 里硬编码的根绝对资源 URL 改写为相对路径（./xxx）。
+
+    `vite build --base=./` 只改写 Vite 生成的引用；源码中字面量写死的
+    /icons/sprite.svg、/brand/*.svg、/examples/*.svg、/strata-done-sound.wav
+    仍从站点根加载。fnOS 网关只转发 /app/<appname>/* 前缀，这些请求会 404：
+    图标不显示、按钮只剩错位文字。改写为相对路径后按文档 URL
+    (/app/<appname>/) 解析，全部落在网关前缀内，且与 prefix 无关。
+    不触碰 /api/、/v1 等接口路径。
+    """
+    changed = 0
+    for p in sorted(dist.rglob("*")):
+        if not p.is_file() or p.suffix not in (".js", ".css", ".html", ".json", ".svg"):
+            continue
+        old = p.read_text(encoding="utf-8", errors="surrogateescape")
+        new = _ROOT_ABS_ASSET.sub(lambda m: m.group(1) + "./" + m.group(2), old)
+        if new != old:
+            p.write_text(new, encoding="utf-8", errors="surrogateescape")
+            changed += 1
+    # 断言：不再有任何根绝对资源引用（允许 /api/、/v1 这类接口路径）
+    residual = []
+    for p in dist.rglob("*"):
+        if p.is_file() and p.suffix in (".js", ".css", ".html"):
+            text = p.read_text(encoding="utf-8", errors="replace")
+            if _ROOT_ABS_ASSET.search(text):
+                residual.append(str(p.relative_to(dist)))
+    if residual:
+        raise BuildError("root-absolute asset URLs remain in dist: "
+                         + ", ".join(residual[:10]))
+    return changed
+
+
+def _vendor_web_app_sdk(dist: Path) -> None:
+    """把官方 fnOS JS SDK（@trimjs/web-app 的 ESM 构建）放进 dist/vendor/。
+
+    ADAPTER 注入的“飞牛应用设置”按钮按需 import() 它，调 openAppSetting()
+    打开 fnOS 的「应用设置」页（用户在这里设置模型目录 / 授权目录）。
+    """
+    import tarfile
+    sdk = CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz"
+    if not sdk.exists():
+        raise BuildError(f"fnOS SDK tarball missing: {sdk} (run fetch first)")
+    with tarfile.open(sdk, "r:gz") as tar:
+        try:
+            fh = tar.extractfile("package/dist/index.js")
+        except KeyError:
+            fh = None
+        if fh is None:
+            raise BuildError("fnOS SDK tarball has no package/dist/index.js")
+        data = fh.read()
+    if len(data) < 10_000:
+        raise BuildError("fnOS SDK dist is suspiciously small")
+    out = dist / "vendor" / "trim-web-app.js"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    log(f"vendored @trimjs/web-app {WEB_APP_SDK_VERSION} -> "
+        f"dist/vendor/trim-web-app.js ({len(data)} bytes)")
+
+
+def _install_official_icons() -> None:
+    """fnOS 包图标（ICON.PNG 64×64 / ICON_256.PNG 256×256）与桌面入口图标，
+    全部来自官方 app/desktop/src-tauri/icons/icon.png（圆角透明底）。"""
+    from PIL import Image
+    src = CACHE_DIR / "meta" / OFFICIAL_ICON_NAME
+    if not src.exists():
+        raise BuildError(f"official app icon missing: {src}")
+    img = Image.open(src).convert("RGBA")
+    if img.size != (512, 512):
+        raise BuildError(f"official app icon unexpected size {img.size}")
+    for size, rels in ((64, ("ICON.PNG", "app/ui/images/icon_64.png")),
+                       (256, ("ICON_256.PNG", "app/ui/images/icon_256.png"))):
+        im = img.resize((size, size), Image.LANCZOS)
+        for rel in rels:
+            p = FPK_ROOT / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            im.save(p, "PNG")
+    for rel, size in (("ICON.PNG", 64), ("ICON_256.PNG", 256),
+                      ("app/ui/images/icon_64.png", 64),
+                      ("app/ui/images/icon_256.png", 256)):
+        p = FPK_ROOT / rel
+        with Image.open(p) as got:
+            if got.size != (size, size):
+                raise BuildError(f"icon {rel}: expected {size}x{size}, "
+                                 f"got {got.size}")
+        if p.stat().st_size > 1024 * 1024:
+            raise BuildError(f"icon {rel} exceeds 1024 KB")
+    log("official app icon installed (ICON.PNG 64x64, ICON_256.PNG 256x256, "
+        "ui/images icon_64/icon_256)")
 
 
 def stage_build_ui(ctx: dict) -> None:
@@ -360,6 +503,11 @@ def stage_build_ui(ctx: dict) -> None:
     if re.search(r'(?:src|href)="/assets/', html):
         raise BuildError("dist/index.html still has root-absolute /assets/ URLs — "
                          "the --base=./ flag did not take effect")
+    # 硬编码在源码里的 /icons/*、/brand/*、/examples/*、音频等：经 DOM 加载，
+    # 不走 fetch 补丁，网关前缀下必 404（图标不显示、按钮排版错乱）→ 相对化。
+    nfix = _rewrite_root_absolute_assets(dist)
+    log(f"UI assets: root-absolute asset URLs made relative in {nfix} file(s)")
+    _vendor_web_app_sdk(dist)
     log(f"UI built: {dist} (relative asset URLs verified)")
     ctx["dist_dir"] = dist
 
@@ -481,8 +629,9 @@ def stage_assemble(ctx: dict) -> None:
         shutil.rmtree(FPK_ROOT)
     FPK_ROOT.mkdir(parents=True)
     shutil.copytree(TEMPLATE_DIR, FPK_ROOT, dirs_exist_ok=True)
+    _install_official_icons()
 
-    strata_dir = FPK_ROOT / "app" / "strata"
+    strata_dir = FPK_ROOT / "app" / APPNAME
     strata_dir.mkdir(parents=True, exist_ok=True)
     for part in ("host", "node", "control"):
         src = PAYLOAD_DIR / part
@@ -518,6 +667,8 @@ def stage_assemble(ctx: dict) -> None:
         f"source_commit={info.get('source_commit', 'unknown')}",
         f"control_sha256={info.get('control_sha256', 'unknown')}",
         f"node_sha256={info.get('node_digest', 'unknown')}",
+        f"app_icon_sha256={vr.sha256_file(CACHE_DIR / 'meta' / OFFICIAL_ICON_NAME)}",
+        f"web_app_sdk=@trimjs/web-app@{WEB_APP_SDK_VERSION}",
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]
@@ -624,10 +775,10 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
     def inner_mode(name: str, member) -> int:
         if member.isdir():
             return 0o755
-        if name == "strata/node/node":
+        if name == f"{APPNAME}/node/node":
             return 0o755
-        if name.startswith("strata/control/"):
-            rel = name[len("strata/control/"):]
+        if name.startswith(f"{APPNAME}/control/"):
+            rel = name[len(f"{APPNAME}/control/"):]
             src = ctrl_modes.get(rel)
             if src is not None and (src & 0o111):
                 return 0o755
@@ -735,12 +886,13 @@ def _verify_fpk(fpk_path: Path) -> None:
             raise BuildError("fpk integrity: cannot read app.tgz")
         with tarfile.open(fileobj=fh, mode="r:gz") as inner:
             imembers = {m.name: m for m in inner.getmembers()}
-            for required in ("strata/host/server/index.mjs", "strata/host/dist/index.html",
-                             "strata/node/node", "shim/gateway.mjs", "ui/config",
-                             "config/strata.env.example", "strata/PAYLOAD-VERSION"):
+            for required in (f"{APPNAME}/host/server/index.mjs",
+                             f"{APPNAME}/host/dist/index.html",
+                             f"{APPNAME}/node/node", "shim/gateway.mjs", "ui/config",
+                             "config/strata.env.example", f"{APPNAME}/PAYLOAD-VERSION"):
                 if required not in imembers:
                     raise BuildError(f"fpk integrity: app.tgz missing {required}")
-            node = imembers["strata/node/node"]
+            node = imembers[f"{APPNAME}/node/node"]
             if node.size < 40 * 1024 * 1024:
                 raise BuildError(f"fpk integrity: node binary too small ({node.size})")
             if node.mode & 0o111 == 0:
@@ -758,8 +910,9 @@ def _verify_fpk(fpk_path: Path) -> None:
             if not chunk:
                 break
             app_md5.update(chunk)
-    if b"appname" not in manifest_bytes or b"strata" not in manifest_bytes:
-        raise BuildError("fpk integrity: manifest content unexpected")
+    if b"appname" not in manifest_bytes or APPNAME.encode() not in manifest_bytes:
+        raise BuildError("fpk integrity: manifest content unexpected "
+                         f"(appname {APPNAME} missing)")
     m = _re.search(rb'checksum\s*=\s*([0-9a-f]{32})', manifest_bytes)
     if not m:
         raise BuildError("fpk integrity: manifest has no checksum field")
@@ -818,7 +971,7 @@ def stage_pack(ctx: dict) -> None:
     if not fresh:
         raise BuildError("fnpack reported success but produced no new/changed .fpk")
     produced = max(fresh, key=lambda p: after[p][0])
-    final = BUILD_DIR / f"strata-{ctx['fpk_version']}.fpk"
+    final = BUILD_DIR / f"{APPNAME}-{ctx['fpk_version']}.fpk"
     if produced.resolve() != final.resolve():
         final.unlink(missing_ok=True)
         shutil.move(str(produced), str(final))
@@ -868,7 +1021,7 @@ def stage_smoke(ctx: dict) -> None:
     node = shutil.which("node") or shutil.which("node.exe")
     if not node:
         raise BuildError("node is required for the smoke test")
-    host_root = FPK_ROOT / "app" / "strata" / "host"
+    host_root = FPK_ROOT / "app" / APPNAME / "host"
     shim = FPK_ROOT / "app" / "shim" / "gateway.mjs"
     if not (host_root / "server" / "index.mjs").exists() or not shim.exists():
         raise BuildError("smoke needs the assembled fpk-root (run after assemble)")

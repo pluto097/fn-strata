@@ -1,13 +1,104 @@
 #!/bin/bash
 # Strata for fnOS — config_callback
-# 配置变更后执行：若应用正在运行则重启，使新配置（如 strata.env 修改、端口变化）生效。
+# 配置变更后执行。
+#
+# 1) 模型存储目录：fnOS「应用设置」里的 wizard_models_dir（绝对路径）→
+#    * 写进 ${TRIM_PKGETC}/strata.env 的 STRATA_MODELS_DIR（下次启动的默认值）；
+#    * 调用 App Host 自己的 POST /api/storage/models-directory 真正切换目录
+#      （host 的 state.modelsDir 优先于环境变量，必须走它的接口持久化；
+#       loopback + 无 Origin 的 curl 请求不带 token 也能通过 request-guard）。
+#      该切换不会移动已有模型文件。
+# 2) 其它配置变更（端口、strata.env 手工编辑等）：若应用在运行则重启使其生效。
 set -u
 
 MAIN="${TRIM_APPDEST}/cmd/main"
+LOG_FILE="${TRIM_PKGVAR}/config.log"
+PORT="${TRIM_SERVICE_PORT:-8791}"
+ENV_FILE="${TRIM_PKGETC}/strata.env"
+NODE_BIN="${TRIM_APPDEST}/fn-strata/node/node"
+[ -x "$NODE_BIN" ] || NODE_BIN="$(command -v node 2> /dev/null || true)"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE" 2>/dev/null || true; }
+fail() {
+  echo "$1" > "${TRIM_TEMP_LOGFILE:-/tmp/strata-config-error.log}" 2>/dev/null || true
+  log "ERROR: $1"
+  exit 1
+}
+
 [ -x "$MAIN" ] || exit 0
 
-if "$MAIN" status > /dev/null 2>&1; then
-  "$MAIN" stop >> "${TRIM_PKGVAR}/config.log" 2>&1 || true
-  "$MAIN" start >> "${TRIM_PKGVAR}/config.log" 2>&1 || true
+WAS_RUNNING=0
+if "$MAIN" status > /dev/null 2>&1; then WAS_RUNNING=1; fi
+
+# ---- 模型存储目录（wizard/config 字段 wizard_models_dir → 环境变量） ----
+MODELS_DIR="${wizard_models_dir:-}"
+# 去首尾空白
+MODELS_DIR="$(printf '%s' "$MODELS_DIR" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+if [ -n "$MODELS_DIR" ]; then
+  case "$MODELS_DIR" in
+    /*) ;;
+    *) fail "模型存储目录必须是绝对路径：${MODELS_DIR}" ;;
+  esac
+  case "$MODELS_DIR" in
+    *$'\n'*|*$'\r'*) fail "模型存储目录不能包含换行符" ;;
+  esac
+  [ -d "$MODELS_DIR" ] || fail "模型存储目录不存在：${MODELS_DIR}（请先创建该目录，或在 应用设置→授权目录 中授权）"
+  if id "$TRIM_USERNAME" > /dev/null 2>&1 && command -v runuser > /dev/null 2>&1; then
+    runuser -u "$TRIM_USERNAME" -- test -w "$MODELS_DIR" 2> /dev/null \
+      || fail "模型存储目录对应用用户 ${TRIM_USERNAME} 不可写：${MODELS_DIR}（请在 应用设置→授权目录 中授权该目录）"
+  else
+    [ -w "$MODELS_DIR" ] || fail "模型存储目录不可写：${MODELS_DIR}"
+  fi
+  MODELS_DIR="$(cd "$MODELS_DIR" 2> /dev/null && pwd)" || fail "无法解析模型存储目录：${MODELS_DIR}"
+
+  # 幂等写入 strata.env 的 STRATA_MODELS_DIR（保留文件其余内容）
+  TMP_ENV="${ENV_FILE}.tmp.$$"
+  {
+    grep -v '^STRATA_MODELS_DIR=' "$ENV_FILE" 2> /dev/null || true
+    printf 'STRATA_MODELS_DIR=%s\n' "$MODELS_DIR"
+  } > "$TMP_ENV" && mv -f "$TMP_ENV" "$ENV_FILE" || fail "无法写入 ${ENV_FILE}"
+  log "models dir -> STRATA_MODELS_DIR=${MODELS_DIR} (${ENV_FILE})"
 fi
+
+# ---- 重启（如原来在运行）或启动（应用模型目录时） ----
+if [ "$WAS_RUNNING" = "1" ]; then
+  "$MAIN" stop >> "$LOG_FILE" 2>&1 || true
+fi
+if [ "$WAS_RUNNING" = "1" ] || [ -n "$MODELS_DIR" ]; then
+  "$MAIN" start >> "$LOG_FILE" 2>&1 || true
+fi
+
+if [ -n "$MODELS_DIR" ]; then
+  # 等 host 就绪
+  READY=0
+  i=0
+  while [ "$i" -lt 60 ]; do
+    CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/" 2> /dev/null)"
+    if [ "$CODE" = "200" ]; then READY=1; break; fi
+    sleep 1
+    i=$((i + 1))
+  done
+  [ "$READY" = "1" ] || fail "模型目录已写入配置，但应用未能在 60s 内就绪（查看 ${TRIM_PKGVAR}/host.log）"
+
+  # 安全 JSON 编码（路径可能有空格/特殊字符），用随包 node
+  if [ -n "${NODE_BIN:-}" ] && [ -x "$NODE_BIN" ]; then
+    JSON_DIR="$("$NODE_BIN" -e 'process.stdout.write(JSON.stringify(process.argv[1]))' "$MODELS_DIR" 2>> "$LOG_FILE")" \
+      || fail "无法编码模型存储目录路径"
+  else
+    JSON_DIR="\"$(printf '%s' "$MODELS_DIR" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+  fi
+
+  OUT="$(curl -sS --max-time 60 -w $'\n%{http_code}' -X POST \
+    "http://127.0.0.1:${PORT}/api/storage/models-directory" \
+    -H 'Content-Type: application/json' \
+    --data "{\"directory\":${JSON_DIR},\"unload\":true}" 2>> "$LOG_FILE")" || fail "调用模型目录切换接口失败（查看 ${LOG_FILE}）"
+  CODE="${OUT##*$'\n'}"
+  BODY="${OUT%$'\n'*}"
+  if [ "$CODE" != "200" ]; then
+    fail "切换模型存储目录失败（HTTP ${CODE}）：${BODY}"
+  fi
+  log "models directory applied (HTTP 200): ${MODELS_DIR}"
+fi
+
 exit 0

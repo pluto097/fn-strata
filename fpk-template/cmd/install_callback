@@ -37,7 +37,7 @@ fi
 if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME:-}" ]; then
   CUR_HARD="$(ulimit -Hl)"
   if [ "$CUR_HARD" != "unlimited" ]; then
-    LIMITS_FILE="/etc/security/limits.d/90-strata.conf"
+    LIMITS_FILE="/etc/security/limits.d/90-fn-strata.conf"
     printf '%s soft memlock unlimited\n%s hard memlock unlimited\n' "$TRIM_USERNAME" "$TRIM_USERNAME" > "$LIMITS_FILE" \
       && log "wrote ${LIMITS_FILE} (memlock unlimited for ${TRIM_USERNAME}); previous hard limit: ${CUR_HARD}"
   else
@@ -49,7 +49,7 @@ fi
 {
   echo "appname=${TRIM_APPNAME}"
   echo "version=${TRIM_APPVER:-unknown}"
-  echo "strata_version=$(cat "${TRIM_APPDEST}/strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
+  echo "strata_version=$(cat "${TRIM_APPDEST}/fn-strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
   echo "installed_at=$(date '+%Y-%m-%d %H:%M:%S')"
 } > "${TRIM_PKGETC}/install-meta.conf" 2> /dev/null
 log "install_callback done"

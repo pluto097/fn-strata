@@ -19,7 +19,7 @@ fi
   echo "appname=${TRIM_APPNAME}"
   echo "version=${TRIM_APPVER:-unknown}"
   echo "previous_version=${TRIM_OLD_APPVER:-unknown}"
-  echo "strata_version=$(cat "${TRIM_APPDEST}/strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
+  echo "strata_version=$(cat "${TRIM_APPDEST}/fn-strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
   echo "upgraded_at=$(date '+%Y-%m-%d %H:%M:%S')"
 } > "${TRIM_PKGETC}/install-meta.conf" 2> /dev/null
 

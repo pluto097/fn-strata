@@ -15,7 +15,7 @@
 - **官方 Web UI**（Strata App Host 无头模式）：聊天、模型库、引擎管理、自动
   调优、图片识别、外部模型 API 等。UI 以官方源码构建（仅 Vite `--base=./`
   构建参数，**零源码修改**），经网关适配器运行在 fnOS 统一网关之下。
-- **统一网关入口**：桌面打开 Strata 即走 `http://<NAS>/app/strata`，复用 NAS
+- **统一网关入口**：桌面打开 Strata 即走 `http://<NAS>/app/fn-strata`，复用 NAS
   登录态，无需额外开放端口给 UI。
 - **OpenAI / Anthropic 兼容 API**（`/v1`，端口 8791）：可配置 API Key，供
   Claude Code、Codex CLI 等编码工具连接（网关强制登录态，命令行工具走端口）。
@@ -23,6 +23,11 @@
   断点续传 + 完整性校验，全部走官方更新链（feed 签名校验）。
 - **fnOS 生命周期**：安装 / 启动 / 停止 / 状态 / 升级 / 卸载（卸载时可选
   保留或删除模型数据）。
+- **模型目录 / 应用设置**：fnOS「应用设置」里有「模型存储目录」字段；页面右下角
+  「飞牛应用设置」按钮可直接打开 fnOS 应用设置页（模型目录 / 授权目录）。
+- **官方图标**：应用图标 / 桌面入口图标来自官方 Strata 图标（圆角透明底，64/256）。
+- 应用标识 `fn-strata`：目录 `/vol1/@appcenter/fn-strata`、`/vol1/@apphome/fn-strata`、
+  `/vol1/@appdata/fn-strata`、数据共享卷 `/vol1/@appshare/fn-strata/data`。
 - **安全姿态**：专用包用户运行（非 root）；GPU 通过 `video`/`render` 附加组
   授权；`/api` 有同源 + token 防护；对外 `/v1` 建议设置 API Key。
 
@@ -32,7 +37,7 @@
 ## 架构
 
 ```
-fnOS 桌面入口 ──/app/strata（NAS 登录态）──> 统一网关 ──app.sock──> gateway shim
+fnOS 桌面入口 ──/app/fn-strata（NAS 登录态）──> 统一网关 ──app.sock──> gateway shim
                                                                     │ 剥前缀 + 注入 __STRATA_HOST__
                                                                     ▼
 编码工具/局域网 ──http://<NAS>:8791/v1（API Key）──────────> Strata App Host（随包 Node，0.0.0.0:8791）
@@ -46,11 +51,11 @@ fnOS 桌面入口 ──/app/strata（NAS 登录态）──> 统一网关 ─�
 ```
 
 fpk 内容 = fpk 模板（本仓库，含网关适配器 `app/shim/gateway.mjs`）+ 构建时
-注入的官方构件：`app/strata/{host,node,control}`。不打入引擎与模型
+注入的官方构件：`app/fn-strata/{host,node,control}`。不打入引擎与模型
 （体积、多卡适配）。
 
 > 为什么 UI 要源码重建：官方 UI 以根路径构建（`/assets/*` 根绝对），在网关
-> 前缀 `/app/strata` 下资源会 404。官方 UI 的 HTTP 客户端原生支持
+> 前缀 `/app/fn-strata` 下资源会 404。官方 UI 的 HTTP 客户端原生支持
 > `globalThis.__STRATA_HOST__` 基址注入（`src/lib/client.ts`），因此用官方
 > 源码 + `vite build --base=./` 重建 + 网关注入适配器即可零源码修改跑在网关下。
 > 详见 [docs/fnos-integration.md](docs/fnos-integration.md)。
@@ -67,7 +72,7 @@ docs/update-strata.md    Strata 新版本快速重打包流程
 
 ## 快速构建
 
-构建产物：`build/strata-<版本>-<修订>.fpk`（如 `strata-0.2.35-2.fpk`）。
+构建产物：`build/fn-strata-<版本>-<修订>.fpk`（如 `fn-strata-0.2.35-2.fpk`）。
 版本号自动取 Strata 版本。需要：Python ≥3.11、Node ≥24.12、git（均 Windows 可用）。
 
 ### 方式 A：Windows 本机（推荐）
@@ -91,7 +96,7 @@ SHA-256/Ed25519 校验 → `npm ci` + `vite build --base=./` → 组装 → fnpa
 
 ```bash
 # fnOS 设备上（推荐，脚本化）
-appcenter-cli install-fpk build/strata-0.2.35-2.fpk
+appcenter-cli install-fpk build/fn-strata-0.2.35-2.fpk
 ```
 
 或：应用中心 → 手动安装入口 → 选择 `.fpk`。本地 `--nosign` 包安装时会出现
@@ -99,10 +104,12 @@ appcenter-cli install-fpk build/strata-0.2.35-2.fpk
 
 ## 首次使用
 
-1. 桌面打开 **Strata** 入口 → 网关地址 `http://<NAS>/app/strata` 加载官方 UI
+1. 桌面打开 **Strata** 入口 → 网关地址 `http://<NAS>/app/fn-strata` 加载官方 UI
    （已带 NAS 登录态）。
 2. 按 UI 提示下载引擎（约 0.5–0.7 GB，按显卡自动选择，可断点续传）。
-3. 在 UI「设置 → 存储」把模型目录指到数据共享卷（模型数十 GB，勿放系统分区）。
+3. 模型目录：默认 `/vol1/@appshare/fn-strata/data/models`（数据共享卷；模型数十 GB，
+   勿放系统分区）。要改：点页面右下角「飞牛应用设置」→「模型存储目录」填绝对路径
+   （数据卷之外的目录先在「授权目录」里授权）→ 保存后应用自动重启并切换（不搬运已有模型）。
 4. 下载模型包 → 开始聊天；流式输出、图片上传均可用。
 5. 需要让其他设备/编码工具接入时：在 UI 中启用 `/v1` 的 API Key，
    Base URL 填 `http://<NAS IP>:8791/v1`（网关强制登录态，命令行工具走端口）。
@@ -114,15 +121,16 @@ appcenter-cli install-fpk build/strata-0.2.35-2.fpk
 
 | 数据 | 位置 | 说明 |
 | --- | --- | --- |
-| 设置、聊天记录 | `@apphome`（`TRIM_PKGHOME`） | 升级/重启保留 |
-| 引擎组件、模型、工作区 | 应用数据共享卷（`TRIM_DATA_SHARE_PATHS`） | 安装时创建，UI 内可改模型目录 |
-| 日志、PID、临时 | `@appdata`（`TRIM_PKGVAR`）、`TRIM_PKGTMP` | 卸载可选清理 |
+| 设置、聊天记录 | `/vol1/@apphome/fn-strata/.strata`（`TRIM_PKGHOME`） | 升级/重启保留 |
+| 引擎组件、工作区 | `/vol1/@appshare/fn-strata/data/`（`TRIM_DATA_SHARE_PATHS`） | `strata-data/`、`workspace/` |
+| 模型（默认） | `/vol1/@appshare/fn-strata/data/models` | 可在 fnOS「应用设置 → Strata 模型存储」修改（`STRATA_MODELS_DIR`） |
+| 日志、PID、临时 | `/vol1/@appdata/fn-strata`（`TRIM_PKGVAR`）、`TRIM_PKGTMP` | 卸载可选清理 |
 
 ## 更新 Strata
 
 ```bash
 python tools/fpk-build/build.py --version 0.2.40
-appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保留
+appcenter-cli install-fpk build/fn-strata-0.2.40-1.fpk  # 升级安装，数据保留
 ```
 
 完整流程与验证清单：[docs/update-strata.md](docs/update-strata.md)。
@@ -130,7 +138,7 @@ appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保�
 ## 常见问题
 
 - **打开入口显示“拒绝连接”**：确认应用中心里 Strata 为“运行中”；若启动失败，
-  错误提示与 `/var/apps/strata/var/host.log` 会给出原因（端口占用、数据目录
+  错误提示与 `/var/apps/fn-strata/var/host.log` 会给出原因（端口占用、数据目录
   权限、包不完整等）。
 - **启动失败提示端口占用**：`manifest` 已声明 `checkport=true`，系统会阻止
   占用端口的启动；按提示改端口（见 docs/fnos-integration.md 的端口说明）。
@@ -143,6 +151,14 @@ appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保�
   确认。异常残留时重启应用或 NAS。
 - **包用户 GPU 权限不足**：见 [docs/fnos-integration.md](docs/fnos-integration.md)
   的「GPU 权限」小节（含最小修复步骤）。
+- **从旧 `strata` 应用迁移**：应用标识/目录已改为 `fn-strata`。请先**卸载旧 `strata` 应用**
+  （否则 8791 端口会被占用）再安装新包；旧数据不会自动迁移，迁移命令见
+  [docs/fnos-integration.md](docs/fnos-integration.md) §9.1。
+- **界面图标不显示 / 按钮排版错乱**：v3 已修复（把源码硬编码的根绝对资源路径在构建时
+  相对化）；请安装 0.2.35-5 或更新。
+- **「有可用更新」点了没反应**：v3 已修复（`STRATA_APP_VERSION` 改为官方版本号 0.2.35，
+  Control 不再误判预发布）。**应用本体更新走 fnOS 应用中心**（安装新 fpk）；应用内
+  更新按钮只用于官方 Control/引擎更新。
 
 ## 开源与许可
 

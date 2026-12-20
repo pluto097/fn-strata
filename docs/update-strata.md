@@ -20,13 +20,15 @@ python tools/fpk-build/build.py --smoke
    `fetch-node.sh`）、feed 元数据。
 2. **verify**：feed Ed25519 验签；Control SHA-256（与 SHA256SUMS.txt 交叉核对）；
    Node 归档 SHA-256（与 fetch-node.sh 记录值比对）。
-3. **build-ui**：`npm ci`（lock 未变时跳过）+ `vite build --base=./`，并断言
-   dist 资源为相对路径。
+3. **build-ui**：`npm ci`（lock 未变时跳过）+ `vite build --base=./`，断言
+   dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`，
+   vendor 官方 fnOS SDK（`@trimjs/web-app`）到 `dist/vendor/`。
 4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
-   → `app/strata/{host,node,control}`；合并模板 → `fnpack build --nosign`。
+   → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
+   合并模板 → `fnpack build --nosign`。
 
-产物 `build/strata-<版本>-<修订>.fpk`，溯源见 `build/MANIFEST.txt` 与
-`app/strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
+产物 `build/fn-strata-<版本>-<修订>.fpk`，溯源见 `build/MANIFEST.txt` 与
+`app/fn-strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
 
 零本地环境时：GitHub Actions（仓库 → Actions → Build fpk → Run workflow）。
 
@@ -44,7 +46,7 @@ python tools/fpk-build/build.py --smoke
 1. 构建日志无 ERROR；`build/MANIFEST.txt` 校验链完整（feed 验签 OK、control/
    node SHA-256 OK）。
 2. 可选：`--smoke` 本地冒烟（host 起服务、dist 相对路径、shim 代理 + 注入断言）。
-3. 测试机升级安装：`appcenter-cli install-fpk build/strata-<新>.fpk`。
+3. 测试机升级安装：`appcenter-cli install-fpk build/fn-strata-<新>.fpk`。
 4. 抽查：网关入口 UI 打开、聊天流式输出、引擎/模型可用、`/v1` 可用、停止后
    显存释放、聊天记录保留。
 5. 若上游改了布局（build.py 会断言 `app/host/package.json`、`server/index.mjs`、
@@ -65,7 +67,7 @@ git tag -a fpk-0.2.40-1 -m "Strata 0.2.40"
 git push origin main --tags
 ```
 
-可选：把 `build/strata-*.fpk` 作为 GitHub Release 附件（仓库公开时他人可直接
+可选：把 `build/fn-strata-*.fpk` 作为 GitHub Release 附件（仓库公开时他人可直接
 下载安装）。注意 `--nosign` 包仅供本地调试分发；若将来上架飞牛商店，需按
 fnOS 文档申请开发者证书并改用签名打包（管线已预留：去掉 `--nosign` 即可，
 证书配置见 <https://developer.fnnas.com/docs/quick-started/app-signing>）。

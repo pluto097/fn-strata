@@ -9,8 +9,8 @@
 | --- | --- | --- |
 | 运行形态 | 原生 fpk（非 Docker） | 用户要求；原生生命周期可控、无容器层 |
 | UI | Strata App Host 无头模式（`node server/index.mjs --dist dist`） | 官方支持的无壳运行方式；官方 UI 源码原样 |
-| 访问方式 | **统一网关为主**（`/app/strata`，复用 NAS 登录态）+ **保留 8791 端口**（`service_port=8791`，`checkport=true`） | 网关复用系统域名与登录态；端口保留供 `/v1`（编码工具无法携带 NAS 登录态过网关）与网关异常时的备用 UI 访问 |
-| 运行用户 | 专用包用户 `strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
+| 访问方式 | **统一网关为主**（`/app/fn-strata`，复用 NAS 登录态）+ **保留 8791 端口**（`service_port=8791`，`checkport=true`） | 网关复用系统域名与登录态；端口保留供 `/v1`（编码工具无法携带 NAS 登录态过网关）与网关异常时的备用 UI 访问 |
+| 运行用户 | 专用包用户 `fn-strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
 | GPU 授权 | `join-groups: ["video", "render"]` | fnOS FAQ 推荐方式（设备文件权限 + 附加组） |
 | 引擎/模型 | 不随 fpk 分发，首启在官方 UI 内下载 | fpk 体积、多显卡适配、官方更新链（feed 签名校验） |
 | 构件来源 | 源码模式：官方源码（git tag 钉定，host server 原样）+ UI 源码重建（`vite build --base=./`，零源码修改）+ nodejs.org 官方 Node（校验和取自 Strata 官方 `fetch-node.sh`）+ 官方 Control tar.gz（SHA-256） | 全管线 Windows 可跑；每个构件可独立校验；harness 不含（agent 功能按官方设计降级） |
@@ -18,20 +18,20 @@
 
 ## 2. 安装后的目录布局
 
-fnOS 框架目录（`/var/apps/strata/`）与数据卷映射：
+fnOS 框架目录（`/var/apps/fn-strata/`）与数据卷映射：
 
 | 路径 | 环境变量 | 内容 |
 | --- | --- | --- |
 | 框架目录 | — | `manifest`、`cmd/`、`config/`（privilege/resource）、`ICON*.PNG`、`wizard/` |
-| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
+| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`fn-strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
 | `etc` → @appconf 卷 | `TRIM_PKGETC` | `strata.env`（用户可改）、`install-meta.conf` |
 | `var` → @appdata 卷 | `TRIM_PKGVAR` | `host.log`、`host.pid`、`shim.pid`、`state/`（XDG_STATE_HOME） |
 | `home` → @apphome 卷 | `TRIM_PKGHOME` | 进程的 `HOME`：`.strata` 等（聊天记录、设置） |
 | `tmp` | `TRIM_PKGTMP` | `cache/`（XDG_CACHE_HOME） |
-| 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、模型目录（UI 内设置指向此处） |
+| 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、`models/`（默认模型目录，STRATA_MODELS_DIR） |
 
 > ⚠️ 注意：fpk 里 `app/` 目录的内容（`app.tgz`）安装后解到 **target 根**，不是
-> `target/app/`。`cmd/main` 等脚本中的载荷路径均为 `${TRIM_APPDEST}/strata/...`。
+> `target/app/`。`cmd/main` 等脚本中的载荷路径均为 `${TRIM_APPDEST}/fn-strata/...`。
 
 ## 3. GPU 权限（风险 R1）
 
@@ -46,7 +46,7 @@ FAQ 明确禁止）：
 # 查看设备节点属组
 ls -l /dev/nvidia* /dev/dri/renderD*
 # 方案 A：把包用户加入设备节点所属组（示例为 video）
-usermod -aG video strata
+usermod -aG video fn-strata
 # 方案 B：udev 规则固定属组（持久，推荐）
 echo 'KERNEL=="nvidia[0-9]*",GROUP="video",MODE="0660"' > /etc/udev/rules.d/99-strata-gpu.rules
 echo 'KERNEL=="renderD*",GROUP="render",MODE="0660"' >> /etc/udev/rules.d/99-strata-gpu.rules
@@ -59,11 +59,11 @@ udevadm control --reload && udevadm trigger
 
 Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`）。
 `install_callback` 在满足条件时（root 运行且当前 hard limit 非 unlimited）自动写入
-`/etc/security/limits.d/90-strata.conf`。
+`/etc/security/limits.d/90-fn-strata.conf`。
 
 注意：limits.d 是否作用于 fnOS 的应用启动路径取决于其进程派生方式（PAM 登录会话
 通常生效，守护进程派生可能不生效）。若引擎报内存/锁页相关错误，用
-`runuser -u strata -- bash -lc 'ulimit -l'` 检查；必要时联系 fnOS 或改用
+`runuser -u fn-strata -- bash -lc 'ulimit -l'` 检查；必要时联系 fnOS 或改用
 `prlimit` 包装启动（当前 `cmd/main` 未使用，保持官方命令原样）。
 
 ## 5. 安全姿态
@@ -78,35 +78,35 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
   一律走 8791 端口。
 - 8791 端口面向局域网：**不要端口映射到公网**；远程访问用 fnOS 防火墙限制来源
   或 Tailscale 等组网。
-- 网关入口（`/app/strata`）：仅已登录 NAS 用户可访问（fnOS 网关校验会话），
+- 网关入口（`/app/fn-strata`）：仅已登录 NAS 用户可访问（fnOS 网关校验会话），
   并附带 `X-Trim-Userid` 等用户头（Strata v1 未消费这些头，仅透传）。
 - 未接入 fnOS 开放 API（`api-scope`/`TRIM_API_TOKEN`）：v1 不需要文件授权接口，
-  模型目录由用户在 UI 内指向数据共享卷。
+  默认模型目录为数据共享卷下的 `models/`（`STRATA_MODELS_DIR`），也可在 fnOS「应用设置 → Strata 模型存储」里改。
 
 ## 6. 真机验收清单
 
 在 x86_64 + NVIDIA 的 fnOS 测试机上：
 
-1. `appcenter-cli install-fpk build/strata-<ver>-<rev>.fpk` 安装成功，桌面出现 Strata 图标。
+1. `appcenter-cli install-fpk build/fn-strata-<ver>-<rev>.fpk` 安装成功，桌面出现 Strata 图标。
    （构建管线已在打包后重写 tar 权限：`cmd/*`、node 二进制、control 可执行文件
-   均带可执行位；若手工解包过旧版 fpk 可用 `ls -l /var/apps/strata/target/strata/node/node`
+   均带可执行位；若手工解包过旧版 fpk 可用 `ls -l /var/apps/fn-strata/target/strata/node/node`
    抽查。）
-2. 打开桌面入口 → 加载 `http://<NAS>/app/strata` → 官方 UI 出现（已带 NAS 登录态，
+2. 打开桌面入口 → 加载 `http://<NAS>/app/fn-strata` → 官方 UI 出现（已带 NAS 登录态，
    无需再输密码）；硬件检测列出 NVIDIA 卡；引擎建议与驱动匹配
    （cuda13 需驱动 ≥580.65，否则落 cuda12）。
-3. UI 下载引擎（校验通过）→ 设置模型目录到数据共享卷 → 下载模型包。
+3. UI 下载引擎（校验通过）→ 模型目录：默认 `/vol1/@appshare/fn-strata/data/models`，可在 fnOS「应用设置 → Strata 模型存储」修改（页面右下角「飞牛应用设置」按钮可直接打开）→ 下载模型包。
 4. **聊天流式输出正常（SSE 经网关不缓冲——关键验证项，见 §7.3 风险 R-A）**；
    图片上传可用（VISION 开启时）；大引擎文件导入（`/api/engine/from-file`）
    经网关不被截断（风险 R-D；受限时改用端口页操作）。
 5. 另一台机器：`curl http://<NAS>:8791/v1/models`（带 UI 配置的 Key）+ 一次
    chat completion；Claude Code/Codex 等工具可连接。
-6. 网关异常回退演练：手动杀掉 shim 进程（`kill $(cat /var/apps/strata/var/shim.pid)`）
+6. 网关异常回退演练：手动杀掉 shim 进程（`kill $(cat /var/apps/fn-strata/var/shim.pid)`）
    → 端口入口 `http://<NAS>:8791` 仍可用 → 重启应用后网关入口恢复。
 7. 应用中心停止 → `nvidia-smi` 显存释放（最多等 120s 优雅卸载）；启动恢复。
 8. NAS 重启 → 应用自启；模型可直接加载。
 9. 升级安装新版本 fpk → 聊天记录、模型、引擎仍在，服务正常。
 10. 卸载：选“删除”后数据卷无残留、无进程；选“保留”后文件仍在。
-11. `ps -u strata` 确认非 root；`id strata` 含 video/render；
+11. `ps -u fn-strata` 确认非 root；`id fn-strata` 含 video/render；
     `$TRIM_PKGVAR/install.log` 无权限警告。
 
 ## 7. 统一网关适配器（v2 实现）
@@ -115,7 +115,7 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 
 官方 UI 以 Vite 默认 `base='/'` 构建：`index.html` 引 `/assets/*`、组件内
 `fetch('/api/*')`、`fetch('/icons/sprite.svg')` 均为根绝对路径。fnOS 统一网关
-把 `/app/strata/*` 转发到应用 socket 且**保留前缀**，根绝对路径的请求会绕过
+把 `/app/fn-strata/*` 转发到应用 socket 且**保留前缀**，根绝对路径的请求会绕过
 网关直接打到 NAS 根域 → 404。
 
 ### 7.2 适配方案（零源码修改）
@@ -125,7 +125,7 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 2. **基址注入**：官方 UI 的 HTTP 客户端（`src/lib/client.ts`）原生支持
    `globalThis.__STRATA_HOST__`（`BASE = __STRATA_HOST__ ?? ''`），`api.*` 与
    EventSource 全部走 `${BASE}${path}`。shim 对 HTML 响应注入
-   `window.__STRATA_HOST__='/app/strata'` → 主 API 层全部前缀安全。
+   `window.__STRATA_HOST__='/app/fn-strata'` → 主 API 层全部前缀安全。
 3. **散落调用补丁**：约 13 处组件内直接 `fetch('/api/...')`/`fetch('/icons/...')`
    绕过 client.ts。shim 注入的适配器同时补丁 `fetch`/`EventSource`/URL，把
    `/api/`、`/icons/`、`/assets/` 开头的根绝对路径加上前缀。
@@ -154,3 +154,47 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 重新构建（网关入口不依赖端口；`app/ui/config` 为网关型，无 port 字段）。
 fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/install`
 表单），可作为后续增强（需同时设置 `os_min_version=1.2.1200`）。
+## 9. v3 (0.2.35-5) 变更
+
+### 9.1 应用标识改为 fn-strata
+
+- `manifest.appname=fn-strata`；安装目录 `/vol1/@appcenter/fn-strata`、`/vol1/@apphome/fn-strata`、`/vol1/@appdata/fn-strata`；
+  数据共享卷 `/vol1/@appshare/fn-strata/data`（`config/resource` 的 `fn-strata/data`）。包用户/组 `fn-strata`。
+- 网关前缀 `/app/fn-strata`：`app/ui/config`、`cmd/main` GATEWAY_PREFIX、gateway shim 默认值三处一致。
+- 载荷顶层目录 `${TRIM_APPDEST}/fn-strata/{host,node,control}`（原 `strata/`）。
+- **迁移**：新旧是两个应用。先卸载旧 `strata` 应用（否则 8791 端口会被旧应用占用），旧数据不会自动迁移。可选手动迁移（停掉旧应用后，以 root）：
+  ```bash
+  mv /vol1/@apphome/strata/.strata /vol1/@apphome/fn-strata/.strata      # 设置/聊天/状态
+  mv /vol1/@appshare/strata/data/* /vol1/@appshare/fn-strata/data/        # 引擎组件 / 工作区 / 模型
+  chown -R fn-strata:fn-strata /vol1/@apphome/fn-strata /vol1/@appshare/fn-strata/data
+  ```
+  或在新应用里重新下载模型。旧的 state.json 里记录的模型目录如已不存在，在 UI/应用设置里重新指定即可。
+
+### 9.2 模型存储目录：fnOS「应用设置」
+
+- 默认 `${data_share}/models` → `/vol1/@appshare/fn-strata/data/models`（`cmd/main setup_env` 的 `STRATA_MODELS_DIR` 默认值；`strata.env` 可覆盖）。host 的 `defaultModelDirectory()` 读取它（state 无 modelsDir 时）。
+- 新增 `wizard/config`（fnOS 原生「应用设置」页）：字段 `wizard_models_dir`（绝对路径，留空=不改）。
+  - `cmd/config_callback`：校验（绝对、存在、strata 用户可写）→ 幂等写入 `${TRIM_PKGETC}/strata.env` 的 `STRATA_MODELS_DIR` → 重启 →
+    `POST http://127.0.0.1:8791/api/storage/models-directory` `{"directory":"…","unload":true}`（loopback、无 Origin，curl 不带 token 也过 request-guard）。
+    host 自己的 `validateModelsDirectory + changeModelsDirectory` 会保存 `state.modelsDir`——它优先于 env，所以必须走此接口才真正生效。
+  - **不移动已有模型文件**：请把旧模型移到新目录，或选空目录后重新下载。失败会写 `config.log` 并在 `TRIM_TEMP_LOGFILE` 给出提示。
+  - 数据卷之外的目录需先在 fnOS「应用设置 → 授权目录」授予 ACL，否则 host 会拒绝（"folder is unavailable or not writable"）。
+- 页面右下角注入「飞牛应用设置」按钮（shim 的 ADAPTER 脚本）：点击动态 `import('./vendor/trim-web-app.js')`（官方 `@trimjs/web-app@0.7.0`，manifest 已声明 `micro_app=true`）→ `new TrimApp().openAppSetting()` 打开 fnOS 应用设置页。
+
+### 9.3 「有可用更新」提示点过没反应
+
+- 原因：此前 `STRATA_APP_VERSION` = fpk 版本 `0.2.35-N`。Control 的 `app_version_key()` 把带 `-` 的当预发布（键值 < 正式版 `0.2.35`）→ feed 的 app 版本永远"更新"；
+  而 fpk 里没有 Tauri shell 更新桥（`appUpdater=null`），点更新只会更新 Control/引擎，装不了 app → 提示永远在。
+- 修复：`cmd/main` 的 `STRATA_APP_VERSION` 改取 `PAYLOAD-VERSION` 的 `strata_version`（0.2.35）→ 状态 current，提示消失。
+- **应用本体更新走 fnOS 应用中心（安装新 fpk）**；上游发新版而 fpk 未更新时 app 提示可能再现（点了只更新 Control/引擎），发布新 fpk 即可消除。
+
+### 9.4 UI 图标不显示 / 按钮排版错乱
+
+- 源码硬编码的根绝对路径 `/icons/sprite.svg`（`<use href>` 图标 sprite）、`/brand/*.svg`、`/examples/*.svg`、`/strata-done-sound.wav` 不走 window.fetch，
+  fetch 前缀补丁覆盖不到；网关下走根路径 404 → 图标全缺、按钮只剩错位文字。
+- 修复：`build.py` 的 `stage_build_ui` 后处理 `_rewrite_root_absolute_assets(dist)` 把 dist 内 JS/CSS/HTML 中这些字面量改为 `./…` 相对路径，并断言无残留（不动 `/api/`、`/v1`）。
+
+### 9.5 官方图标
+
+- 来源：官方 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512×512 RGBA 圆角透明底；sha256 3b26050b…）。
+- Pillow LANCZOS 生成 `ICON.PNG`（64×64，规范要求；旧模板是 512）、`ICON_256.PNG`（256×256）、`app/ui/images/icon_64.png`、`icon_256.png`。
