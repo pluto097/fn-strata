@@ -1,6 +1,6 @@
 name: Build fpk
 
-# 云端构建 Strata for fnOS 的 .fpk 包（无需本地 Linux/WSL 环境）。
+# 云端构建 Strata for fnOS 的 .fpk 包（源码模式：官方源码 + 官方 Node/Control 构件）。
 # 用法：仓库页面 → Actions → Build fpk → Run workflow。
 # 可填写 Strata 版本（留空 = 最新正式版）与 fpk 修订号。
 
@@ -29,6 +29,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # UI 构建要求 Node >= 24.12（与 Strata 官方 fetch-node.sh 钉定版本一致）
+          node-version: "24"
 
       - name: Run Ed25519 self-test
         run: python tools/fpk-build/verify_release.py --selftest

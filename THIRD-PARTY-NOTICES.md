@@ -2,19 +2,23 @@
 
 本仓库（fn-strata）是 [Strata](https://github.com/Niko1221/Strata) 的飞牛 fnOS
 打包工程。**仓库本身不包含任何上游二进制或模型文件**：构建脚本在构建时从
-Strata 官方 GitHub Releases 下载构件，逐一校验 SHA-256 与签名后才组装进 fpk。
+Strata 官方仓库/Releases 与 nodejs.org 获取源码与构件，逐一校验 SHA-256 与
+签名后才组装进 fpk。
 
 ## Strata（上游项目）
 
 - 来源：<https://github.com/Niko1221/Strata>
 - 许可：MIT License（© Niko1221 及贡献者）
 - 本仓库使用的官方构件（以构建时实际下载为准）：
-  - `Strata-<版本>-linux-x86_64.AppImage`：桌面安装包，内含 App Host
-    （`host/server` + `host/dist` Web UI）、随包 Node.js 运行时、Strata Control
-    （内嵌 CPython 3.12 与哈希锁定的 Python 依赖）、Harness 组件。
-  - `strata-control-<版本>-linux-x86_64.tar.gz`：Control/Terminal 独立包（备选来源）。
+  - Strata 源码（git tag 钉定，`app/host` 目录）：App Host 服务端
+    （`server/`，原样使用）与 Web UI 源码（`src/`、`public/`，以官方源码 +
+    `vite build --base=./` 构建参数重建，不改一行代码）。
+  - `strata-control-<版本>-linux-x86_64.tar.gz`：Control/Terminal 官方独立包
+    （内嵌 CPython 3.12 与哈希锁定的 Python 依赖），SHA-256 校验。
   - `strata-feed.json`（及 `.sig`）：官方更新 feed，Strata 运行时据此下载引擎与
     组件（Ed25519 签名，公钥见上游仓库 `terminal/strata_control/update_keys.json`）。
+  - DeepSeek Harness 组件：**不随 fpk 分发**；agent 会话功能按上游设计优雅
+    降级为“直接路径 + 提示”。
   - 引擎组件包（cuda12/cuda13/hip-*/sycl 等）与模型文件：**不随 fpk 分发**，
     由应用首启时在官方 UI 内从上游/Hugging Face 下载，遵循各自许可。
 - 商标与品牌：Strata 名称与品牌素材归上游所有；本仓库图标为占位设计，
@@ -22,7 +26,9 @@ Strata 官方 GitHub Releases 下载构件，逐一校验 SHA-256 与签名后�
 
 ## Node.js
 
-- 随 AppImage 分发的 Node.js 运行时遵循 [Node.js 许可](https://github.com/nodejs/node/blob/main/LICENSE)（MIT）。
+- 随包 Node.js 运行时取自 nodejs.org 官方构建（linux-x64），版本与 SHA-256
+  摘要解析自 Strata 官方 `app/desktop/scripts/fetch-node.sh`，遵循
+  [Node.js 许可](https://github.com/nodejs/node/blob/main/LICENSE)（MIT）。
 
 ## CPython 与 Python 依赖
 

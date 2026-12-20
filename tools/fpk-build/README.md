@@ -1,7 +1,8 @@
 # fpk 构建管线
 
-把 Strata 官方发布构件打包为飞牛 fnOS 原生 `.fpk` 应用。仅依赖 Python 3.11+
-标准库（`tomllib` 需要 3.11+）。
+把 Strata 官方源码与构件打包为飞牛 fnOS 原生 `.fpk` 应用（源码模式 v2：
+全管线 Windows/Linux/macOS 可跑，无需 Linux/WSL）。仅依赖 Python 3.11+
+标准库（`tomllib` 需要 3.11+）；UI 构建另需 Node ≥24.12 与 git。
 
 ## 用法
 
@@ -9,46 +10,54 @@
 # 最新正式版（默认跟踪 latest）
 python tools/fpk-build/build.py
 
-# 指定版本 / 修订号（fpk 版本 = <strata>-<rev>，如 0.2.35-1）
+# 指定版本 / 修订号（fpk 版本 = <strata>-<rev>，如 0.2.35-2）
 python tools/fpk-build/build.py --version 0.2.35 --rev 2
 
 # 只跑部分阶段
 python tools/fpk-build/build.py --stage fetch --stage verify
 
-# 模板与打包环节的冒烟测试（假载荷，不需要 Linux）
+# 本地冒烟测试：起 App Host + 网关 shim 并探测（需真实载荷）
+python tools/fpk-build/build.py --smoke
+
+# 模板与打包环节的冒烟测试（假载荷，跳过 UI 构建）
 python tools/fpk-build/build.py --stub-payload
 
 # 校验链自检（RFC 8032 向量）
 python tools/fpk-build/verify_release.py --selftest
 ```
 
-产物：`build/strata-<版本>.<修订>.fpk`；溯源清单：`build/MANIFEST.txt`。
+产物：`build/strata-<版本>-<修订>.fpk`；溯源清单：`build/MANIFEST.txt` 与
+包内 `app/strata/PAYLOAD-VERSION`。
 
 ## 阶段
 
 | 阶段 | 内容 | 平台要求 |
 | --- | --- | --- |
-| fetch | 下载 AppImage、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络） |
-| verify | AppImage SHA-256 比对 + latest.json 交叉核对 + feed Ed25519 验签 | 任意 |
-| extract | 解包 AppImage，取出 `host/`、`node/`、`control/`、`harness/` 等 | **Linux 或 WSL** |
-| assemble | 模板 + 载荷合成 `build/fpk-root/`，写版本与溯源 | 任意 |
-| pack | 调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack） | 任意（fnpack 有 Windows/Linux/macOS 版） |
+| fetch | git 稀疏克隆 Strata 源码（tag 钉定）；下载 Control tar.gz、nodejs.org Node、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
+| verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对） | 任意 |
+| build-ui | `npm ci`（lock 未变时跳过）+ `vite build --base=./`；断言 dist 资源为相对路径 | Node ≥24.12 |
+| assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`，写版本与溯源 | 任意 |
+| pack | 调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；按“本次新建/改写”认领产物 | 任意（fnpack 有 Windows/Linux/macOS 版） |
+| smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
 
-## Windows 开发机的 extract 方案
+## 构件来源与校验
 
-1. **WSL**（推荐）：`wsl --install` 后重启，管线自动经 `wsl.exe` 调用
-   `extract_appimage.sh`。
-2. **fnOS 设备上直接构建**：NAS 是 Debian 系，`apt-get install squashfs-tools`
-   后整条管线可在 NAS 上运行（见 README 方式 B）。
-3. **GitHub Actions**：`.github/workflows/build-fpk.yml`，零本地环境。
+| 构件 | 来源 | 校验 |
+| --- | --- | --- |
+| App Host 服务端 | Strata 源码 `app/host/server`（原样） | git tag 钉定 |
+| Web UI | Strata 源码 `app/host`（`vite build --base=./`，零代码修改） | dist 相对路径断言 |
+| Node 运行时 | nodejs.org 官方 linux-x64 构建 | SHA-256 vs Strata 官方 `fetch-node.sh` 记录值 |
+| Control | 官方 release `strata-control-*-linux-x86_64.tar.gz` | SHA-256 vs feed + SHA256SUMS.txt |
+| feed | 官方 release | Ed25519 验签（公钥取自对应 tag 的 `update_keys.json`，与运行时 `strata update` 同一信任链） |
 
-## 校验链
+任何一步失败即中止，不产出包。
 
-- `SHA256SUMS.txt`：官方发布校验和（AppImage 必须匹配）。
-- `latest.json`：与官方更新器同源的 sha256/size 交叉核对。
-- `strata-feed.json` + `.sig`：Ed25519 验签，公钥取自 Strata 仓库对应 tag 的
-  `terminal/strata_control/update_keys.json`——与运行时 `strata update` 同一信任链。
-- 任何一步失败即中止，不产出包。
+## 历史说明
+
+v1 采用“官方 AppImage 解包”路线（需 Linux/WSL 解 squashfs）。v2 改为源码
+模式后该路线移除（`extract_appimage.sh` 已删除，历史见 git）。AppImage 路线
+的唯一优势是构件字节级等同官方安装包，但无法支持统一网关（UI 需前缀适配），
+且引入 Linux 依赖；源码模式构件同样全部官方、可校验，且全平台可构建。
 
 ## 版本钉定
 

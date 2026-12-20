@@ -9,14 +9,26 @@
 python tools/fpk-build/build.py
 # 或钉定版本 / 修订号
 python tools/fpk-build/build.py --version 0.2.40 --rev 1
+# 追加本地冒烟测试（起 host + 网关 shim 并探测）
+python tools/fpk-build/build.py --smoke
 ```
 
-管线自动完成：下载官方构件 → SHA-256/签名校验 → 解包 AppImage → 合成 fpk →
-`fnpack build --nosign`。产物 `build/strata-<版本>-<修订>.fpk`，溯源见
-`build/MANIFEST.txt`（每个构件的 SHA-256 与版本）。
+管线自动完成（全平台，Windows 本机即可）：
 
-无 Linux/WSL 环境时：在 fnOS 设备上直接运行（README 方式 B），或用
-GitHub Actions（仓库 → Actions → Build fpk → Run workflow）。
+1. **fetch**：git 稀疏克隆 Strata 源码（tag 钉定，`app/host` + 脚本）；下载
+   官方 Control tar.gz、nodejs.org Node（版本与校验和解析自 Strata 官方
+   `fetch-node.sh`）、feed 元数据。
+2. **verify**：feed Ed25519 验签；Control SHA-256（与 SHA256SUMS.txt 交叉核对）；
+   Node 归档 SHA-256（与 fetch-node.sh 记录值比对）。
+3. **build-ui**：`npm ci`（lock 未变时跳过）+ `vite build --base=./`，并断言
+   dist 资源为相对路径。
+4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
+   → `app/strata/{host,node,control}`；合并模板 → `fnpack build --nosign`。
+
+产物 `build/strata-<版本>-<修订>.fpk`，溯源见 `build/MANIFEST.txt` 与
+`app/strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
+
+零本地环境时：GitHub Actions（仓库 → Actions → Build fpk → Run workflow）。
 
 ## 哪些更新不需要重打包
 
@@ -24,18 +36,20 @@ GitHub Actions（仓库 → Actions → Build fpk → Run workflow）。
 | --- | --- |
 | 引擎更新（cuda/hip/sycl 组件） | **否**：应用运行时经官方 feed（Ed25519 签名）在 UI 内更新 |
 | 模型更新/新模型 | 否：UI 内下载 |
-| Control/Terminal 更新 | 通常否（随 AppImage 内的 control 走）；大版本变化时重打包以带入新 control |
-| Strata 新版本（App Host/UI/Node） | **是**：重打包 |
+| Control/Terminal 更新 | 通常否（随包 control 走）；大版本变化时重打包以带入新 control |
+| Strata 新版本（App Host/UI/Node） | **是**：重打包（UI 自动源码重建） |
 
 ## 重打包后的验证（最小集）
 
-1. 构建日志无 ERROR；`build/MANIFEST.txt` 校验链完整（AppImage sha256 与
-   SHA256SUMS 一致、feed 验签 OK）。
-2. 测试机升级安装：`appcenter-cli install-fpk build/strata-<新>.fpk`。
-3. 抽查：UI 打开、引擎/模型可用、`/v1` 可用、停止后显存释放、聊天记录保留。
-4. 若上游改了布局（extract 脚本会断言 `host/server/index.mjs`、
-   `host/dist/index.html`、node、control 的存在；失败即提示），按报错调整
-   `tools/fpk-build/extract_appimage.sh` 的定位逻辑。
+1. 构建日志无 ERROR；`build/MANIFEST.txt` 校验链完整（feed 验签 OK、control/
+   node SHA-256 OK）。
+2. 可选：`--smoke` 本地冒烟（host 起服务、dist 相对路径、shim 代理 + 注入断言）。
+3. 测试机升级安装：`appcenter-cli install-fpk build/strata-<新>.fpk`。
+4. 抽查：网关入口 UI 打开、聊天流式输出、引擎/模型可用、`/v1` 可用、停止后
+   显存释放、聊天记录保留。
+5. 若上游改了布局（build.py 会断言 `app/host/package.json`、`server/index.mjs`、
+   `dist/index.html`、control 的 `BUNDLE.json`/`strata.py`、node 归档成员的存在；
+   失败即提示），按报错调整对应定位逻辑。
 
 ## 数据兼容
 

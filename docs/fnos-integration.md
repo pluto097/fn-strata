@@ -8,12 +8,13 @@
 | 决策 | 选择 | 原因 |
 | --- | --- | --- |
 | 运行形态 | 原生 fpk（非 Docker） | 用户要求；原生生命周期可控、无容器层 |
-| UI | Strata App Host 无头模式（`node server/index.mjs --dist dist`） | 官方支持的无壳运行方式；官方 UI 原样 |
-| 访问方式 | 端口服务（`service_port=8791`，`checkport=true`） | 官方 UI 以根路径构建（`/assets/*`、`/api/*` 根绝对路径），统一网关前缀下资源会 404；端口直开与官方假设一致（网关方案见 §7） |
+| UI | Strata App Host 无头模式（`node server/index.mjs --dist dist`） | 官方支持的无壳运行方式；官方 UI 源码原样 |
+| 访问方式 | **统一网关为主**（`/app/strata`，复用 NAS 登录态）+ **保留 8791 端口**（`service_port=8791`，`checkport=true`） | 网关复用系统域名与登录态；端口保留供 `/v1`（编码工具无法携带 NAS 登录态过网关）与网关异常时的备用 UI 访问 |
 | 运行用户 | 专用包用户 `strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
 | GPU 授权 | `join-groups: ["video", "render"]` | fnOS FAQ 推荐方式（设备文件权限 + 附加组） |
 | 引擎/模型 | 不随 fpk 分发，首启在官方 UI 内下载 | fpk 体积、多显卡适配、官方更新链（feed 签名校验） |
-| 构件来源 | 官方 AppImage 解包（host/node/control/harness） | 官方构件零修改 |
+| 构件来源 | 源码模式：官方源码（git tag 钉定，host server 原样）+ UI 源码重建（`vite build --base=./`，零源码修改）+ nodejs.org 官方 Node（校验和取自 Strata 官方 `fetch-node.sh`）+ 官方 Control tar.gz（SHA-256） | 全管线 Windows 可跑；每个构件可独立校验；harness 不含（agent 功能按官方设计降级） |
+| 网关适配 | `app/shim/gateway.mjs`（零依赖 Node 反向代理） | 官方 UI 根路径构建与网关前缀冲突的桥接层，见 §7 |
 
 ## 2. 安装后的目录布局
 
@@ -22,9 +23,9 @@ fnOS 框架目录（`/var/apps/strata/`）与数据卷映射：
 | 路径 | 环境变量 | 内容 |
 | --- | --- | --- |
 | 框架目录 | — | `manifest`、`cmd/`、`config/`（privilege/resource）、`ICON*.PNG`、`wizard/` |
-| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`strata/{host,node,control,harness}`、`config/strata.env.example`、`ui/` |
+| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
 | `etc` → @appconf 卷 | `TRIM_PKGETC` | `strata.env`（用户可改）、`install-meta.conf` |
-| `var` → @appdata 卷 | `TRIM_PKGVAR` | `host.log`、`host.pid`、`state/`（XDG_STATE_HOME） |
+| `var` → @appdata 卷 | `TRIM_PKGVAR` | `host.log`、`host.pid`、`shim.pid`、`state/`（XDG_STATE_HOME） |
 | `home` → @apphome 卷 | `TRIM_PKGHOME` | 进程的 `HOME`：`.strata` 等（聊天记录、设置） |
 | `tmp` | `TRIM_PKGTMP` | `cache/`（XDG_CACHE_HOME） |
 | 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、模型目录（UI 内设置指向此处） |
@@ -69,10 +70,16 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 
 - `/api`（主机控制面）：同源 Origin 校验 + 每次启动随机 `x-strata-token`
   （host 注入页面 `<meta name="strata-token">`），跨站请求被拒绝（上游
-  request-guard 机制，原样保留）。
+  request-guard 机制，原样保留）。经网关时 shim 把转发请求的 `Host` 头设为
+  `Origin` 的 authority，保证 host 的同源判定（origin == host）通过；host 绑定
+  `0.0.0.0`，不做额外 Host 白名单校验。
 - `/v1`（OpenAI 兼容 API）：CORS 全开；对外提供时应在 UI 设置 API Key。
+  网关会强制校验 NAS 登录态，命令行工具（curl/Claude Code/Codex）无法过网关，
+  一律走 8791 端口。
 - 8791 端口面向局域网：**不要端口映射到公网**；远程访问用 fnOS 防火墙限制来源
   或 Tailscale 等组网。
+- 网关入口（`/app/strata`）：仅已登录 NAS 用户可访问（fnOS 网关校验会话），
+  并附带 `X-Trim-Userid` 等用户头（Strata v1 未消费这些头，仅透传）。
 - 未接入 fnOS 开放 API（`api-scope`/`TRIM_API_TOKEN`）：v1 不需要文件授权接口，
   模型目录由用户在 UI 内指向数据共享卷。
 
@@ -81,35 +88,69 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 在 x86_64 + NVIDIA 的 fnOS 测试机上：
 
 1. `appcenter-cli install-fpk build/strata-<ver>-<rev>.fpk` 安装成功，桌面出现 Strata 图标。
-2. 打开入口 → 官方 UI 加载；硬件检测列出 NVIDIA 卡；引擎建议与驱动匹配
+   （构建管线已在打包后重写 tar 权限：`cmd/*`、node 二进制、control 可执行文件
+   均带可执行位；若手工解包过旧版 fpk 可用 `ls -l /var/apps/strata/target/strata/node/node`
+   抽查。）
+2. 打开桌面入口 → 加载 `http://<NAS>/app/strata` → 官方 UI 出现（已带 NAS 登录态，
+   无需再输密码）；硬件检测列出 NVIDIA 卡；引擎建议与驱动匹配
    （cuda13 需驱动 ≥580.65，否则落 cuda12）。
 3. UI 下载引擎（校验通过）→ 设置模型目录到数据共享卷 → 下载模型包。
-4. 聊天流式输出正常；图片上传可用（VISION 开启时）。
+4. **聊天流式输出正常（SSE 经网关不缓冲——关键验证项，见 §7.3 风险 R-A）**；
+   图片上传可用（VISION 开启时）；大引擎文件导入（`/api/engine/from-file`）
+   经网关不被截断（风险 R-D；受限时改用端口页操作）。
 5. 另一台机器：`curl http://<NAS>:8791/v1/models`（带 UI 配置的 Key）+ 一次
    chat completion；Claude Code/Codex 等工具可连接。
-6. 应用中心停止 → `nvidia-smi` 显存释放（最多等 120s 优雅卸载）；启动恢复。
-7. NAS 重启 → 应用自启；模型可直接加载。
-8. 升级安装新版本 fpk → 聊天记录、模型、引擎仍在，服务正常。
-9. 卸载：选“删除”后数据卷无残留、无进程；选“保留”后文件仍在。
-10. `ps -u strata` 确认非 root；`id strata` 含 video/render；
+6. 网关异常回退演练：手动杀掉 shim 进程（`kill $(cat /var/apps/strata/var/shim.pid)`）
+   → 端口入口 `http://<NAS>:8791` 仍可用 → 重启应用后网关入口恢复。
+7. 应用中心停止 → `nvidia-smi` 显存释放（最多等 120s 优雅卸载）；启动恢复。
+8. NAS 重启 → 应用自启；模型可直接加载。
+9. 升级安装新版本 fpk → 聊天记录、模型、引擎仍在，服务正常。
+10. 卸载：选“删除”后数据卷无残留、无进程；选“保留”后文件仍在。
+11. `ps -u strata` 确认非 root；`id strata` 含 video/render；
     `$TRIM_PKGVAR/install.log` 无权限警告。
 
-## 7. 阶段二（可选）：统一网关接入
+## 7. 统一网关适配器（v2 实现）
 
-若未来希望复用 NAS 域名与登录态（`/app/strata` 入口），需要：
+### 7.1 为什么需要适配器
 
-1. 从源码重建官方 UI：`app/host` 的 Vite `base` 改为 `'./'`，API 调用改为
-   相对/可配置基址（上游未提供该配置，属源码改动，违背“官方构件零修改”，
-   故 v1 不做）。
-2. 增加前缀剥离代理：监听 `${TRIM_APPDEST}/app.sock`，剥离 `/app/strata` 前缀
-   后转发到 `127.0.0.1:8791`（SSE 直通）。
-3. `app/ui/config` 改为 `gatewayPrefix`/`gatewaySocket` 入口；
-   `manifest` 去掉 `service_port`。
-4. 验证 SSE 流式事件（`/api/events`）经网关不缓冲。
+官方 UI 以 Vite 默认 `base='/'` 构建：`index.html` 引 `/assets/*`、组件内
+`fetch('/api/*')`、`fetch('/icons/sprite.svg')` 均为根绝对路径。fnOS 统一网关
+把 `/app/strata/*` 转发到应用 socket 且**保留前缀**，根绝对路径的请求会绕过
+网关直接打到 NAS 根域 → 404。
+
+### 7.2 适配方案（零源码修改）
+
+1. **UI 源码重建**：官方源码 + `vite build --base=./`（命令行参数，不改代码）。
+   资源、动态 import、CSS url、favicon 全部变为相对路径，前缀安全。
+2. **基址注入**：官方 UI 的 HTTP 客户端（`src/lib/client.ts`）原生支持
+   `globalThis.__STRATA_HOST__`（`BASE = __STRATA_HOST__ ?? ''`），`api.*` 与
+   EventSource 全部走 `${BASE}${path}`。shim 对 HTML 响应注入
+   `window.__STRATA_HOST__='/app/strata'` → 主 API 层全部前缀安全。
+3. **散落调用补丁**：约 13 处组件内直接 `fetch('/api/...')`/`fetch('/icons/...')`
+   绕过 client.ts。shim 注入的适配器同时补丁 `fetch`/`EventSource`/URL，把
+   `/api/`、`/icons/`、`/assets/` 开头的根绝对路径加上前缀。
+4. **反向代理**：shim 监听 `${TRIM_APPDEST}/app.sock`（chmod 0666），剥前缀后
+   流式反代到 `127.0.0.1:8791`；`Host` 头策略：带 `Origin` 的请求用 Origin 的
+   authority（保证 host 同源判定通过），导航请求保持原样。SSE/流式/上传不缓冲。
+
+### 7.3 风险与验证
+
+| # | 风险 | 验证/缓解 |
+| --- | --- | --- |
+| R-A | 网关对 SSE（`/api/events`、聊天流）缓冲 | 验收清单第 4 项真机验证；Strata 客户端自带 10s 静默重连 watchdog，最坏为事件延迟；彻底失效则入口回退端口型（一行配置） |
+| R-C | fetch 补丁遗漏某些根绝对调用 | 补丁覆盖三前缀；验收抽查：退出按钮、更新检查、引擎文件导入、sprite.svg |
+| R-D | 网关对大上传（引擎导入 >500MB）的体积限制 | 真机探测；受限则文档指引在端口页（`:8791`）操作导入 |
+| R-E | 网关改写 Host 头导致同源校验 403 | shim 已用 Origin authority 作 Host；若仍 403，查 host.log 的 request-guard 记录 |
+
+### 7.4 回退路径
+
+若网关方案在真机上不可接受：`app/ui/config` 改回端口入口
+（`"protocol": "http", "port": "8791", "url": "/"`，去掉 gateway 两字段），
+重新构建即可；shim 与 `app.sock` 保留不影响端口入口。
 
 ## 8. 端口变更
 
-当前固定 8791。变更方法：`fpk-template/manifest` 的 `service_port` 与
-`fpk-template/app/ui/config` 的 `port` 同步修改后重新构建。
+当前固定 8791。变更方法：`fpk-template/manifest` 的 `service_port` 修改后
+重新构建（网关入口不依赖端口；`app/ui/config` 为网关型，无 port 字段）。
 fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/install`
 表单），可作为后续增强（需同时设置 `os_min_version=1.2.1200`）。

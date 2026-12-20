@@ -1,82 +1,88 @@
 # Strata for fnOS — 飞牛 fnOS 原生应用
 
 把 [Strata](https://github.com/Niko1221/Strata)（本地大模型推理应用）移植打包为
-飞牛 fnOS **原生 fpk 应用**：官方 UI、官方完整核心功能、官方构件零修改；
-Strata 发布新版后，**一条命令重新构建 fpk**。
+飞牛 fnOS **原生 fpk 应用**：官方 UI、官方完整核心功能；Strata 发布新版后，
+**一条命令重新构建 fpk**（Windows 本机即可完成，无需 Linux/WSL）。
 
 - 上游：[Niko1221/Strata](https://github.com/Niko1221/Strata)（MIT）
 - 本仓库：fpk 模板 + 构建管线 + 文档。**不含任何上游二进制**——构建时从官方
-  Releases 下载并校验（SHA-256 + Ed25519 feed 签名），见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-- 目标环境：飞牛 fnOS（x86_64，NVIDIA/AMD/Intel 显卡均可，引擎按卡自动下载）。
+  来源获取并校验（源码 git 钉定 tag、Node 校验和取自 Strata 官方脚本、
+  Control 经 SHA-256、feed 经 Ed25519 验签），见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+- 目标环境：飞牛 fnOS ≥1.1.3100（x86_64，NVIDIA/AMD/Intel 显卡均可，引擎按卡自动下载）。
 
 ## 功能
 
-- **官方 Web UI**（Strata App Host 无头模式，构件原样）：聊天、模型库、引擎
-  管理、自动调优、图片识别、外部模型 API 等。
-- **OpenAI / Anthropic 兼容 API**（`/v1`）：可配置 API Key，供 Claude Code、
-  Codex CLI 等编码工具连接（官方 `strata connect` 同款地址格式）。
+- **官方 Web UI**（Strata App Host 无头模式）：聊天、模型库、引擎管理、自动
+  调优、图片识别、外部模型 API 等。UI 以官方源码构建（仅 Vite `--base=./`
+  构建参数，**零源码修改**），经网关适配器运行在 fnOS 统一网关之下。
+- **统一网关入口**：桌面打开 Strata 即走 `http://<NAS>/app/strata`，复用 NAS
+  登录态，无需额外开放端口给 UI。
+- **OpenAI / Anthropic 兼容 API**（`/v1`，端口 8791）：可配置 API Key，供
+  Claude Code、Codex CLI 等编码工具连接（网关强制登录态，命令行工具走端口）。
 - **引擎与模型首启下载**：按显卡自动选择引擎（cuda12/cuda13/hip/sycl），
-  断点续传 + 完整性校验，全部走官方更新链。
+  断点续传 + 完整性校验，全部走官方更新链（feed 签名校验）。
 - **fnOS 生命周期**：安装 / 启动 / 停止 / 状态 / 升级 / 卸载（卸载时可选
   保留或删除模型数据）。
 - **安全姿态**：专用包用户运行（非 root）；GPU 通过 `video`/`render` 附加组
   授权；`/api` 有同源 + token 防护；对外 `/v1` 建议设置 API Key。
 
+> 已知边界：随包不含 DeepSeek Harness 组件（agent 会话），相关功能按官方设计
+> 优雅降级为“直接路径 + 提示”，聊天/模型/API 等核心功能不受影响。
+
 ## 架构
 
 ```
-fnOS 桌面入口/浏览器 ──http──> Strata App Host（随包 Node，0.0.0.0:8791）
-                                 ├─ 官方 Web UI（host/dist）
-                                 ├─ /api/*   聊天、模型库、引擎管理、调优
-                                 ├─ /v1/*    OpenAI 兼容 API（可配 Key）
-                                 └─ Strata Control（内嵌 Python）
-                                      └─ runtime start → Strata 引擎进程
-                                           引擎/模型由 UI 首启下载（官方机制）
+fnOS 桌面入口 ──/app/strata（NAS 登录态）──> 统一网关 ──app.sock──> gateway shim
+                                                                    │ 剥前缀 + 注入 __STRATA_HOST__
+                                                                    ▼
+编码工具/局域网 ──http://<NAS>:8791/v1（API Key）──────────> Strata App Host（随包 Node，0.0.0.0:8791）
+                                                                    ├─ 官方 Web UI（host/dist，源码重建）
+                                                                    ├─ /api/*   聊天、模型库、引擎管理、调优
+                                                                    ├─ /v1/*    OpenAI 兼容 API（可配 Key）
+                                                                    └─ Strata Control（内嵌 Python）
+                                                                         └─ runtime start → Strata 引擎进程
+                                                                              引擎/模型由 UI 首启下载（官方机制）
 数据：设置与聊天记录 → @apphome；引擎组件/模型/工作区 → 应用数据共享卷
 ```
 
-fpk 内容 = fpk 模板（本仓库）+ 官方构件（构建时注入）：
-`app/strata/{host,node,control,harness}`。不打入引擎与模型（体积、多卡适配）。
+fpk 内容 = fpk 模板（本仓库，含网关适配器 `app/shim/gateway.mjs`）+ 构建时
+注入的官方构件：`app/strata/{host,node,control}`。不打入引擎与模型
+（体积、多卡适配）。
 
-> 为什么用端口服务而不是统一网关：官方 UI 以根路径构建（`/assets/*`、`/api/*`
-> 根绝对路径），在网关前缀下无法工作，除非改源码重 build UI——本方案坚持
-> 官方构件零修改。网关接入方案见 [docs/fnos-integration.md](docs/fnos-integration.md)。
+> 为什么 UI 要源码重建：官方 UI 以根路径构建（`/assets/*` 根绝对），在网关
+> 前缀 `/app/strata` 下资源会 404。官方 UI 的 HTTP 客户端原生支持
+> `globalThis.__STRATA_HOST__` 基址注入（`src/lib/client.ts`），因此用官方
+> 源码 + `vite build --base=./` 重建 + 网关注入适配器即可零源码修改跑在网关下。
+> 详见 [docs/fnos-integration.md](docs/fnos-integration.md)。
 
 ## 仓库结构
 
 ```
-fpk-template/            fpk 项目模板（manifest、权限、资源、入口、cmd/*、wizard）
-tools/fpk-build/         构建管线：build.py 一键 下载→校验→解包→组装→fnpack
-docs/fnos-integration.md fnOS 集成决策、真机验收清单、风险与修复指引
+fpk-template/            fpk 项目模板（manifest、权限、资源、网关入口、cmd/*、shim、wizard）
+tools/fpk-build/         构建管线：build.py 一键 拉源码→下载构件→校验→构建 UI→组装→fnpack
+docs/fnos-integration.md fnOS 集成决策、网关适配器说明、真机验收清单、风险与修复指引
 docs/update-strata.md    Strata 新版本快速重打包流程
 .github/workflows/       GitHub Actions 云端构建（可选路径）
 ```
 
 ## 快速构建
 
-构建产物：`build/strata-<版本>-<修订>.fpk`（如 `strata-0.2.35-1.fpk`）。版本号自动取 Strata 版本。
+构建产物：`build/strata-<版本>-<修订>.fpk`（如 `strata-0.2.35-2.fpk`）。
+版本号自动取 Strata 版本。需要：Python ≥3.11、Node ≥24.12、git（均 Windows 可用）。
 
-### 方式 A：Windows 本机（下载/校验/组装/打包）+ WSL（解包）
+### 方式 A：Windows 本机（推荐）
 
 ```powershell
-# 1) 安装 WSL（如尚未安装，需重启一次）
-wsl --install
-# 2) 一键构建（fetch/verify/assemble 在 Windows，extract 自动走 WSL，
-#    fnpack 自动下载 Windows 版）
-python tools/fpk-build/build.py
+python tools/fpk-build/build.py                 # 最新正式版
+python tools/fpk-build/build.py --version 0.2.35 --rev 2   # 钉定版本
+python tools/fpk-build/build.py --smoke         # 追加本地冒烟测试（host+shim）
 ```
 
-### 方式 B：直接在 fnOS 设备上构建（无需 WSL）
+管线全在 Windows 上跑：git 稀疏克隆官方源码（tag 钉定）→ 下载官方 Control
+tar.gz 与 nodejs.org Node（校验和取自 Strata 官方 `fetch-node.sh`）→
+SHA-256/Ed25519 校验 → `npm ci` + `vite build --base=./` → 组装 → fnpack。
 
-fnOS 基于 Debian，可直接在 NAS 上完成全部步骤：
-
-```bash
-sudo apt-get install -y squashfs-tools curl   # 解包工具
-git clone https://github.com/pluto097/fn-strata.git && cd fn-strata
-python3 tools/fpk-build/build.py
-```
-
-### 方式 C：GitHub Actions（零本地环境）
+### 方式 B：GitHub Actions（零本地环境）
 
 推送本仓库到 GitHub → **Actions → Build fpk → Run workflow**（可填 Strata
 版本，默认最新）→ 运行结束后下载 `strata-fpk` artifact。
@@ -85,7 +91,7 @@ python3 tools/fpk-build/build.py
 
 ```bash
 # fnOS 设备上（推荐，脚本化）
-appcenter-cli install-fpk build/strata-0.2.35-1.fpk
+appcenter-cli install-fpk build/strata-0.2.35-2.fpk
 ```
 
 或：应用中心 → 手动安装入口 → 选择 `.fpk`。本地 `--nosign` 包安装时会出现
@@ -93,12 +99,13 @@ appcenter-cli install-fpk build/strata-0.2.35-1.fpk
 
 ## 首次使用
 
-1. 桌面打开 **Strata** 入口（或浏览器访问 `http://<NAS IP>:8791`）。
+1. 桌面打开 **Strata** 入口 → 网关地址 `http://<NAS>/app/strata` 加载官方 UI
+   （已带 NAS 登录态）。
 2. 按 UI 提示下载引擎（约 0.5–0.7 GB，按显卡自动选择，可断点续传）。
 3. 在 UI「设置 → 存储」把模型目录指到数据共享卷（模型数十 GB，勿放系统分区）。
 4. 下载模型包 → 开始聊天；流式输出、图片上传均可用。
 5. 需要让其他设备/编码工具接入时：在 UI 中启用 `/v1` 的 API Key，
-   Base URL 填 `http://<NAS IP>:8791/v1`。
+   Base URL 填 `http://<NAS IP>:8791/v1`（网关强制登录态，命令行工具走端口）。
 
 > ⚠️ 安全：8791 端口面向局域网开放。请勿将其端口映射到公网；远程访问建议
 > 使用 fnOS 防火墙限制来源或 Tailscale 等组网方式。对外提供 API 务必设置 Key。
@@ -114,7 +121,7 @@ appcenter-cli install-fpk build/strata-0.2.35-1.fpk
 ## 更新 Strata
 
 ```bash
-python tools/fpk-build/build.py --version 0.2.40   # 或 --latest
+python tools/fpk-build/build.py --version 0.2.40
 appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保留
 ```
 
@@ -122,10 +129,16 @@ appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保�
 
 ## 常见问题
 
+- **打开入口显示“拒绝连接”**：确认应用中心里 Strata 为“运行中”；若启动失败，
+  错误提示与 `/var/apps/strata/var/host.log` 会给出原因（端口占用、数据目录
+  权限、包不完整等）。
 - **启动失败提示端口占用**：`manifest` 已声明 `checkport=true`，系统会阻止
   占用端口的启动；按提示改端口（见 docs/fnos-integration.md 的端口说明）。
 - **UI 提示找不到引擎/引擎不匹配**：官方机制会给出下载或提示；驱动过旧时
   自动落到 cuda12 引擎，仍不匹配则更新显卡驱动。
+- **网关下聊天无流式输出**：SSE 经网关被缓冲的可能性存在（验收清单第 4 项）；
+  若复现，把 `app/ui/config` 临时改回端口入口（`protocol=http`+`port=8791`）
+  重打包即可回退，见 docs/fnos-integration.md §7。
 - **停止后显存未释放**：应用停止会给引擎最多 120 秒优雅卸载；`nvidia-smi`
   确认。异常残留时重启应用或 NAS。
 - **包用户 GPU 权限不足**：见 [docs/fnos-integration.md](docs/fnos-integration.md)
@@ -134,7 +147,7 @@ appcenter-cli install-fpk build/strata-0.2.40-1.fpk  # 升级安装，数据保�
 ## 开源与许可
 
 - 本仓库代码：[MIT](LICENSE)。
-- Strata 及构建时下载的官方构件：上游 MIT，构件版权归上游所有，本仓库不分发；
+- Strata 及构建时获取的官方构件/源码：上游 MIT，版权归上游所有，本仓库不分发；
   详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 - 推送到你的 GitHub：仓库已关联 remote 时直接 `git push -u origin main`；
   未关联时 `git remote add origin <你的仓库地址>`。

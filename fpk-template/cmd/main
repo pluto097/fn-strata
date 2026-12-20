@@ -1,33 +1,47 @@
 #!/bin/bash
 # Strata for fnOS — 运行控制：start | stop | status
 #
-# 启动随包的 Strata App Host（官方构件，无头模式）：
-#   node ${TRIM_APPDEST}/strata/host/server/index.mjs --dist ${TRIM_APPDEST}/strata/host/dist
+# 双进程模型：
+#   1. gateway shim（app/shim/gateway.mjs）：监听统一网关 Unix Socket
+#      ${TRIM_APPDEST}/app.sock，剥掉 /app/strata 前缀后反代到 App Host，
+#      并对 HTML 注入 __STRATA_HOST__ 基址（官方 UI 零源码修改跑在网关下）。
+#   2. Strata App Host（官方构件，无头模式）：
+#      node ${TRIM_APPDEST}/strata/host/server/index.mjs --dist .../dist
+#      监听 127.0.0.1/0.0.0.0:${TRIM_SERVICE_PORT}，同时服务 UI、NAS 内网
+#      端口入口（http://NAS:8791）与 OpenAI 兼容 /v1 API（编码工具直连）。
 # 数据目录全部通过 TRIM_* 与 XDG/STRATA_* 环境变量定位，不硬编码路径。
 set -u
 
 APP_NAME="strata"
 LOG_FILE="${TRIM_PKGVAR}/host.log"
-PID_FILE="${TRIM_PKGVAR}/host.pid"
+HOST_PID_FILE="${TRIM_PKGVAR}/host.pid"
+SHIM_PID_FILE="${TRIM_PKGVAR}/shim.pid"
 ENV_FILE="${TRIM_PKGETC}/strata.env"
 # 注意：fpk 中 app/ 目录的内容安装后直接解包到 target 根目录（TRIM_APPDEST），
 # 因此载荷路径是 ${TRIM_APPDEST}/strata/...（不带 app/ 前缀）。
 STRATA_DIR="${TRIM_APPDEST}/strata"
+SHIM_FILE="${TRIM_APPDEST}/shim/gateway.mjs"
 HOST_ENTRY="${STRATA_DIR}/host/server/index.mjs"
 DIST_DIR="${STRATA_DIR}/host/dist"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+GATEWAY_PREFIX="/app/strata"   # 必须与 app/ui/config 的 gatewayPrefix 一致
 READY_TIMEOUT=90
 STOP_TIMEOUT=120
 
 log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
 
 pid_of() {
-  [ -f "$PID_FILE" ] || return 1
+  local file="$1"
+  [ -f "$file" ] || return 1
   local pid
-  pid="$(head -n 1 "$PID_FILE" 2> /dev/null | tr -d '[:space:]')"
+  pid="$(head -n 1 "$file" 2> /dev/null | tr -d '[:space:]')"
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2> /dev/null || return 1
   echo "$pid"
 }
+
+host_pid() { pid_of "$HOST_PID_FILE"; }
+shim_pid() { pid_of "$SHIM_PID_FILE"; }
 
 probe_ready() {
   local code
@@ -38,14 +52,23 @@ probe_ready() {
 fail_start() {
   local msg="$1"
   log_msg "START FAILED: ${msg}"
+  # 尽力清理已启动的半截进程
+  cleanup_started
   # 用户可见错误：简短、可执行（fnOS 规范）
   {
     echo "Strata 启动失败：${msg}"
     echo "详细日志：${LOG_FILE}（最近内容如下）"
     tail -n 15 "$LOG_FILE" 2> /dev/null
   } > "$TRIM_TEMP_LOGFILE"
-  rm -f "$PID_FILE"
   exit 1
+}
+
+cleanup_started() {
+  local pid
+  if pid="$(shim_pid)"; then
+    kill -TERM "$pid" 2> /dev/null || true
+  fi
+  rm -f "$SHIM_PID_FILE" "$HOST_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
 }
 
 setup_env() {
@@ -72,6 +95,10 @@ setup_env() {
   export STRATA_CONTROL_DIR="${STRATA_DIR}/control"
   [ -n "${TRIM_API_TOKEN:-}" ] && export TRIM_API_TOKEN
 
+  # --- 统一网关适配器 ---
+  export GATEWAY_PREFIX
+  export GATEWAY_SOCKET="$SOCKET_PATH"
+
   # 用户覆盖项（存在则加载，同名覆盖上方默认值）
   if [ -f "$ENV_FILE" ]; then
     set -a
@@ -85,32 +112,71 @@ setup_env() {
   return 0
 }
 
+start_shim() {
+  if shim_pid > /dev/null; then
+    return 0
+  fi
+  rm -f "$SHIM_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
+  log_msg "starting gateway shim (socket=${SOCKET_PATH} prefix=${GATEWAY_PREFIX})"
+  nohup "$NODE_BIN" "$SHIM_FILE" >> "$LOG_FILE" 2>&1 &
+  echo $! > "$SHIM_PID_FILE"
+
+  local i
+  for i in $(seq 1 20); do
+    sleep 0.5
+    if ! shim_pid > /dev/null; then
+      return 1
+    fi
+    [ -S "$SOCKET_PATH" ] && return 0
+  done
+  return 1
+}
+
+stop_shim() {
+  local pid
+  pid="$(shim_pid)" || { rm -f "$SHIM_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true; return 0; }
+  log_msg "stopping gateway shim (pid=${pid})"
+  kill -TERM "$pid" 2> /dev/null || true
+  local waited=0
+  while kill -0 "$pid" 2> /dev/null && [ "$waited" -lt 5 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  kill -0 "$pid" 2> /dev/null && kill -KILL "$pid" 2> /dev/null
+  rm -f "$SHIM_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
+}
+
 start_app() {
-  if pid_of > /dev/null; then
+  if host_pid > /dev/null; then
     log_msg "already running"
     return 0
   fi
-  rm -f "$PID_FILE"
+  rm -f "$HOST_PID_FILE"
 
   setup_env || fail_start "无法创建数据目录（检查存储空间与权限）"
 
   [ -f "$HOST_ENTRY" ] || fail_start "缺少 App Host（${HOST_ENTRY}），应用包不完整，请重新构建 fpk"
   [ -d "$DIST_DIR" ] || fail_start "缺少官方 Web UI（${DIST_DIR}），应用包不完整，请重新构建 fpk"
   [ -x "$NODE_BIN" ] || fail_start "缺少随包 Node 运行时（${STRATA_DIR}/node），应用包不完整"
+  [ -f "$SHIM_FILE" ] || fail_start "缺少网关适配器（${SHIM_FILE}），应用包不完整"
   command -v curl > /dev/null 2>&1 || fail_start "系统缺少 curl，无法进行启动就绪探测"
 
+  # 1) 网关适配器（快，先起；上游未就绪时代理返回 502，无副作用）
+  start_shim || fail_start "网关适配器启动失败（查看 ${LOG_FILE}）"
+
+  # 2) App Host（慢，就绪探测最多 90s）
   log_msg "starting strata host (port=${STRATA_PORT} home=${HOME} data=${XDG_DATA_HOME})"
   nohup "$NODE_BIN" "$HOST_ENTRY" --dist "$DIST_DIR" >> "$LOG_FILE" 2>&1 &
-  echo $! > "$PID_FILE"
+  echo $! > "$HOST_PID_FILE"
 
   local i code
   for i in $(seq 1 "$READY_TIMEOUT"); do
     sleep 1
-    if ! pid_of > /dev/null; then
+    if ! host_pid > /dev/null; then
       fail_start "App Host 进程在启动期间退出（常见原因：端口被占用、数据目录权限、缺少依赖）"
     fi
     if probe_ready; then
-      log_msg "started ok (pid=$(pid_of), port=${STRATA_PORT})"
+      log_msg "started ok (host_pid=$(host_pid), shim_pid=$(shim_pid 2>/dev/null || echo -), port=${STRATA_PORT})"
       return 0
     fi
   done
@@ -119,8 +185,10 @@ start_app() {
 
 stop_app() {
   local pid
-  if ! pid="$(pid_of)"; then
-    rm -f "$PID_FILE"
+  if ! pid="$(host_pid)"; then
+    # host 不在但 shim 可能残留：也清理掉
+    stop_shim
+    rm -f "$HOST_PID_FILE"
     log_msg "not running (nothing to stop)"
     return 0
   fi
@@ -149,15 +217,22 @@ stop_app() {
     fi
   fi
 
-  rm -f "$PID_FILE"
-  log_msg "stopped (waited ${waited}s)"
+  rm -f "$HOST_PID_FILE"
+  log_msg "host stopped (waited ${waited}s)"
+
+  # 3) 网关适配器（host 停止后再停，避免停止窗口内网关报 502 噪音）
+  stop_shim
   return 0
 }
 
 status_app() {
-  pid_of > /dev/null || return 3
+  host_pid > /dev/null || return 3
   setup_env > /dev/null 2>&1 || true
   probe_ready || return 3
+  # shim 状态仅记录，不作为失败条件（端口入口仍可用）
+  if ! shim_pid > /dev/null; then
+    log_msg "WARNING: gateway shim not running; /app/strata 网关入口不可用（端口入口正常）"
+  fi
   return 0
 }
 

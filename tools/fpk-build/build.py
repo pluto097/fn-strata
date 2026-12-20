@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
-"""Strata -> fnOS fpk build pipeline (Python stdlib only).
+"""Strata -> fnOS fpk build pipeline v2 (source mode).
 
-Stages (run in order with ``--stage all``, the default):
+Runs entirely on Windows/Linux/macOS — no Linux-only step any more:
+the App Host (server + UI source), the Node runtime and the Control bundle
+are assembled from official, checksum-verified sources instead of unpacking
+the AppImage.
 
-  fetch     download official release artifacts (AppImage, feed, sums, keys)
-  verify    SHA-256 against SHA256SUMS.txt + Ed25519 check of strata-feed.json
-  extract   unpack the AppImage (Linux/WSL) into build/payload/
+Stages (default: fetch, verify, build-ui, assemble, pack):
+
+  fetch     clone the Strata source at the tag (sparse), download the
+            control tarball, the pinned Node runtime and the feed metadata
+  verify    Ed25519 check of strata-feed.json, SHA-256 of the control
+            tarball, SHA-256 of the Node archive against the digest
+            recorded in Strata's own fetch-node.sh
+  build-ui  npm ci + `vite build --base=./` in app/host (the UI source is
+            official and unmodified; only the vite base flag changes)
   assemble  merge fpk-template + payload into build/fpk-root/
   pack      run ``fnpack build --nosign`` and collect the .fpk
+  smoke     (optional) boot the host + gateway shim locally and probe them
 
 Examples::
 
   python tools/fpk-build/build.py                    # latest Strata release
   python tools/fpk-build/build.py --version 0.2.35  # pinned version
-  python tools/fpk-build/build.py --stage fetch --stage verify
-  python tools/fpk-build/build.py --stub-payload    # template/pack smoke test
+  python tools/fpk-build/build.py --smoke           # + local smoke test
+  python tools/fpk-build/build.py --stub-payload    # template smoke (no UI build)
 """
 from __future__ import annotations
 
@@ -25,6 +35,8 @@ import os
 import platform
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -42,8 +54,10 @@ BUILD_DIR = REPO_ROOT / "build"
 CACHE_DIR = BUILD_DIR / "cache"
 PAYLOAD_DIR = BUILD_DIR / "payload"
 FPK_ROOT = BUILD_DIR / "fpk-root"
-FPX_ROOT = FPK_ROOT  # alias (historical name)
-USER_AGENT = "fn-strata-build/1.0 (+https://github.com/pluto097/fn-strata)"
+STRATA_REPO = "https://github.com/Niko1221/Strata.git"
+NODE_DIST = "https://nodejs.org/dist"
+USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
+GATEWAY_PREFIX = "/app/strata"
 
 
 class BuildError(RuntimeError):
@@ -59,7 +73,7 @@ def log(msg: str) -> None:
 # --------------------------------------------------------------------------
 
 
-def http_get(url: str, dest: Path | None = None, timeout: int = 120) -> bytes:
+def http_get(url: str, dest: Path | None = None, timeout: int = 180) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -91,6 +105,13 @@ def http_get(url: str, dest: Path | None = None, timeout: int = 120) -> bytes:
         raise BuildError(f"network error for {url}: {exc.reason}") from exc
 
 
+def release_url(version: str | None, filename: str) -> str:
+    repo = "https://github.com/Niko1221/Strata"
+    if version:
+        return f"{repo}/releases/download/v{version}/{filename}"
+    return f"{repo}/releases/latest/download/{filename}"
+
+
 # --------------------------------------------------------------------------
 # Pins and version resolution
 # --------------------------------------------------------------------------
@@ -104,38 +125,25 @@ def load_pins() -> dict:
     return {}
 
 
-def release_url(version: str | None, filename: str) -> str:
-    repo = "https://github.com/Niko1221/Strata"
-    if version:
-        return f"{repo}/releases/download/v{version}/{filename}"
-    return f"{repo}/releases/latest/download/{filename}"
-
-
-def resolve_version(pins: dict, args) -> tuple[str | None, dict]:
-    """Return (version_or_None, latest_json_dict). version None means 'latest'."""
+def resolve_version(pins: dict, args) -> str:
     if args.version:
-        return args.version, {}
+        return args.version
     pinned = str(pins.get("strata", {}).get("version", "") or "").strip()
     if pinned:
-        return pinned, {}
-    # Track latest: read the official latest.json (no GitHub API needed).
+        return pinned
     latest_path = CACHE_DIR / "meta" / "latest.json"
-    if latest_path.exists() and not args.no_download:
-        try:
-            latest_path.unlink()
-        except OSError:
-            pass
-    if latest_path.exists():
-        data = json.loads(latest_path.read_text(encoding="utf-8"))
-    else:
+    if not latest_path.exists() or args.force_download:
         raw = http_get(release_url(None, "latest.json"))
         latest_path.parent.mkdir(parents=True, exist_ok=True)
         latest_path.write_bytes(raw)
-        data = json.loads(raw.decode("utf-8"))
+    try:
+        data = json.loads(latest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise BuildError(f"cached latest.json is malformed: {exc}") from exc
     version = str(data.get("version", "")).strip()
     if not version:
         raise BuildError("could not resolve the latest Strata version from latest.json")
-    return version, data
+    return version
 
 
 # --------------------------------------------------------------------------
@@ -143,36 +151,113 @@ def resolve_version(pins: dict, args) -> tuple[str | None, dict]:
 # --------------------------------------------------------------------------
 
 
+def _git(args: list[str], cwd: Path | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode != 0:
+        raise BuildError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def fetch_source(version: str, force: bool) -> Path:
+    """Sparse-clone the Strata source at tag v<version> (app/host + scripts)."""
+    src = CACHE_DIR / "src"
+    tag = f"v{version}"
+    marker = src / ".fn-strata-tag"
+    if (not force and marker.exists()
+            and marker.read_text(encoding="utf-8").strip() == tag
+            and (src / "app" / "host" / "package.json").exists()):
+        log(f"source cached: {tag}")
+        return src
+    if src.exists():
+        shutil.rmtree(src, ignore_errors=True)
+    if not shutil.which("git"):
+        raise BuildError("git is required to fetch the Strata source")
+    log(f"cloning Strata source ({tag}, sparse: app/host + scripts)")
+    _git(["clone", "--quiet", "--depth", "1", "--branch", tag,
+          "--filter=blob:none", "--sparse", STRATA_REPO, str(src)])
+    _git(["sparse-checkout", "set", "app/host", "app/desktop/scripts"], cwd=src)
+    marker.write_text(tag, encoding="utf-8")
+    return src
+
+
+def parse_fetch_node(script: Path) -> tuple[str, str]:
+    """Parse the Node version and the linux-x64 digest from fetch-node.sh."""
+    text = script.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'NODE_VERSION="\$\{STRATA_NODE_VERSION:-([^}]+)\}"', text)
+    if not m:
+        raise BuildError(f"could not parse NODE_VERSION from {script}")
+    node_version = m.group(1)
+    m = re.search(r'linux-x64\)\s*echo\s+"([0-9a-f]{64})"', text)
+    if not m:
+        raise BuildError(f"could not parse the linux-x64 digest from {script}")
+    return node_version, m.group(1)
+
+
 def stage_fetch(ctx: dict) -> None:
     version = ctx["version"]
     meta = CACHE_DIR / "meta"
     meta.mkdir(parents=True, exist_ok=True)
 
-    plan: list[tuple[str, str, Path]] = []  # (name, url, dest)
-    plan.append(("SHA256SUMS.txt", release_url(version, "SHA256SUMS.txt"),
-                 meta / "SHA256SUMS.txt"))
-    plan.append(("strata-feed.json", release_url(version, "strata-feed.json"),
-                 meta / "strata-feed.json"))
-    plan.append(("strata-feed.json.sig", release_url(version, "strata-feed.json.sig"),
-                 meta / "strata-feed.json.sig"))
-    keys_url = (f"https://raw.githubusercontent.com/Niko1221/Strata/"
-                f"refs/tags/v{version}/terminal/strata_control/update_keys.json")
-    plan.append(("update_keys.json", keys_url, meta / "update_keys.json"))
-
-    appimage_name = ctx.get("appimage_name") or f"Strata-{version}-linux-x86_64.AppImage"
-    appimage_url = ctx.get("appimage_url") or release_url(version, appimage_name)
-    plan.append((appimage_name, appimage_url, CACHE_DIR / appimage_name))
-
+    # 1) Feed + checksums + feed key (verification chain).
+    feed_path = meta / "strata-feed.json"
+    plan = [
+        ("strata-feed.json", release_url(version, "strata-feed.json"), feed_path),
+        ("strata-feed.json.sig", release_url(version, "strata-feed.json.sig"),
+         meta / "strata-feed.json.sig"),
+        ("SHA256SUMS.txt", release_url(version, "SHA256SUMS.txt"),
+         meta / "SHA256SUMS.txt"),
+        ("update_keys.json",
+         f"https://raw.githubusercontent.com/Niko1221/Strata/refs/tags/v{version}"
+         f"/terminal/strata_control/update_keys.json",
+         meta / "update_keys.json"),
+    ]
     for name, url, dest in plan:
-        if dest.exists() and not args.force_download:
+        if dest.exists() and not ctx["force_download"]:
             log(f"cached: {dest.relative_to(REPO_ROOT)}")
             continue
         log(f"download {name}")
-        t0 = time.time()
         http_get(url, dest)
-        log(f"  done in {time.time() - t0:.1f}s -> {dest.relative_to(REPO_ROOT)}")
-    ctx["appimage_path"] = CACHE_DIR / appimage_name
-    ctx["appimage_name"] = appimage_name
+
+    # 2) Source (host server + UI).
+    src = fetch_source(version, ctx["force_download"])
+    ctx["source_dir"] = src
+    ctx["source_commit"] = _git(["rev-parse", "HEAD"], cwd=src)
+    log(f"source commit: {ctx['source_commit'][:12]}")
+
+    # 3) Control bundle (from the signed feed: linux-x86_64 entry).
+    feed = json.loads(feed_path.read_text(encoding="utf-8"))
+    control = feed.get("control", {})
+    ctrl_pkg = next((p for p in control.get("packages", [])
+                     if p.get("platform") == "linux-x86_64"), None)
+    if not ctrl_pkg:
+        raise BuildError("feed lists no linux-x86_64 control package")
+    ctrl_name = ctrl_pkg["url"]
+    ctx["control_version"] = str(control.get("version", "unknown"))
+    ctx["control_sha256"] = ctrl_pkg["sha256"]
+    ctrl_path = CACHE_DIR / ctrl_name
+    if not ctrl_path.exists() or ctx["force_download"]:
+        log(f"download {ctrl_name} (control {ctx['control_version']})")
+        http_get(release_url(version, ctrl_name), ctrl_path)
+    else:
+        log(f"cached: {ctrl_path.relative_to(REPO_ROOT)}")
+    ctx["control_path"] = ctrl_path
+
+    # 4) Node runtime (version + digest from Strata's own fetch-node.sh).
+    fetch_node = src / "app" / "desktop" / "scripts" / "fetch-node.sh"
+    if not fetch_node.exists():
+        raise BuildError(f"fetch-node.sh not found at {fetch_node}")
+    node_version, node_digest = parse_fetch_node(fetch_node)
+    node_name = f"node-v{node_version}-linux-x64.tar.gz"
+    node_path = CACHE_DIR / node_name
+    ctx["node_version"] = node_version
+    ctx["node_digest"] = node_digest
+    if not node_path.exists() or ctx["force_download"]:
+        log(f"download {node_name} (official nodejs.org build)")
+        http_get(f"{NODE_DIST}/v{node_version}/{node_name}", node_path)
+    else:
+        log(f"cached: {node_path.relative_to(REPO_ROOT)}")
+    ctx["node_path"] = node_path
 
 
 # --------------------------------------------------------------------------
@@ -182,120 +267,101 @@ def stage_fetch(ctx: dict) -> None:
 
 def stage_verify(ctx: dict) -> None:
     meta = CACHE_DIR / "meta"
-    sums_path = meta / "SHA256SUMS.txt"
-    if not sums_path.exists():
-        raise BuildError("SHA256SUMS.txt missing; run the fetch stage first")
-    sums = vr.parse_sha256sums(sums_path.read_text(encoding="utf-8", errors="replace"))
 
-    appimage = ctx["appimage_path"]
-    name = ctx["appimage_name"]
-    if name not in sums:
-        raise BuildError(f"{name} not listed in SHA256SUMS.txt")
-    expected = sums[name]
-    log(f"sha256 {name}")
-    if not vr.verify_sha256(appimage, expected):
-        actual = vr.sha256_file(appimage)
-        raise BuildError(f"SHA-256 mismatch for {name}: expected {expected}, got {actual}")
-    log(f"  OK ({expected})")
-
-    # Cross-check against latest.json when we have it (tracks the updater feed).
-    latest_path = meta / "latest.json"
-    if latest_path.exists():
-        try:
-            data = json.loads(latest_path.read_text(encoding="utf-8"))
-            plat = data.get("platforms", {}).get("linux-x86_64", {})
-            if plat.get("sha256") and plat["sha256"] != expected:
-                raise BuildError("latest.json sha256 disagrees with SHA256SUMS.txt")
-            if plat.get("size"):
-                actual_size = appimage.stat().st_size
-                if actual_size != plat["size"]:
-                    raise BuildError(
-                        f"size mismatch for {name}: latest.json says {plat['size']}, "
-                        f"file is {actual_size}")
-            log("  latest.json cross-check OK")
-        except BuildError:
-            raise
-        except Exception as exc:  # malformed cached latest.json: warn, continue
-            log(f"  WARNING: could not cross-check latest.json ({exc})")
-
+    # Feed signature (same trust chain as the runtime `strata update`).
     if ctx.get("no_feed_verify"):
         log("feed signature check skipped (--no-feed-verify)")
-        return
-    feed, sig, keys = meta / "strata-feed.json", meta / "strata-feed.json.sig", meta / "update_keys.json"
-    if not (feed.exists() and sig.exists() and keys.exists()):
-        raise BuildError("feed files missing; run the fetch stage first")
-    log("verifying strata-feed.json Ed25519 signature")
-    try:
-        ok = vr.verify_feed_signature(feed, sig, keys)
-    except (ValueError, json.JSONDecodeError, KeyError) as exc:
-        raise BuildError(f"feed signature verification error: {exc}") from exc
-    if not ok:
-        raise BuildError("strata-feed.json signature is INVALID — aborting")
-    log("  OK")
-
-
-# --------------------------------------------------------------------------
-# Stage: extract (Linux/WSL)
-# --------------------------------------------------------------------------
-
-
-def _windows_to_wsl(path: Path) -> str:
-    s = str(path.resolve())
-    m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
-    if not m:
-        raise BuildError(f"cannot convert Windows path to WSL path: {s}")
-    drive, rest = m.group(1).lower(), m.group(2).replace("\\", "/")
-    return f"/mnt/{drive}/{rest}"
-
-
-def _wsl_available() -> bool:
-    if shutil.which("wsl.exe") is None:
-        return False
-    try:
-        proc = subprocess.run(
-            ["wsl.exe", "-l", "-q"], capture_output=True, text=True, timeout=30)
-        # No distro installed -> non-zero exit or empty output (UTF-16 output tolerated).
-        out = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode == 0 and bool(out.strip())
-    except Exception:
-        return False
-
-
-def stage_extract(ctx: dict) -> None:
-    script = Path(__file__).resolve().parent / "extract_appimage.sh"
-    appimage = ctx["appimage_path"]
-    if not appimage.exists():
-        raise BuildError(f"AppImage missing: {appimage}; run the fetch stage first")
-
-    PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    # Clean previous payload
-    for child in PAYLOAD_DIR.iterdir():
-        shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
-
-    if os.name == "posix":
-        cmd = ["bash", str(script), str(appimage), str(PAYLOAD_DIR)]
-    elif os.name == "nt":
-        if not _wsl_available():
-            raise BuildError(
-                "AppImage extraction needs Linux. Options:\n"
-                "  1) install WSL (wsl --install, then reboot) and re-run;\n"
-                "  2) build directly on the fnOS device (see README, method B);\n"
-                "  3) use the GitHub Actions workflow (method C).")
-        cmd = ["wsl.exe", "bash", _windows_to_wsl(script),
-               _windows_to_wsl(appimage), _windows_to_wsl(PAYLOAD_DIR)]
     else:
-        raise BuildError(f"unsupported OS for extraction: {platform.system()}")
+        log("verifying strata-feed.json Ed25519 signature")
+        try:
+            ok = vr.verify_feed_signature(meta / "strata-feed.json",
+                                          meta / "strata-feed.json.sig",
+                                          meta / "update_keys.json")
+        except (ValueError, json.JSONDecodeError, KeyError) as exc:
+            raise BuildError(f"feed signature verification error: {exc}") from exc
+        if not ok:
+            raise BuildError("strata-feed.json signature is INVALID — aborting")
+        log("  OK")
 
-    log("extracting AppImage (this unpacks ~700 MB, be patient)")
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    sys.stderr.write(proc.stderr)
+    # SHA256SUMS cross-check for the control tarball.
+    sums_path = meta / "SHA256SUMS.txt"
+    if sums_path.exists():
+        sums = vr.parse_sha256sums(sums_path.read_text(encoding="utf-8",
+                                                       errors="replace"))
+        name = ctx["control_path"].name
+        if name in sums and sums[name] != ctx["control_sha256"]:
+            raise BuildError(f"control sha256 disagrees between feed and SHA256SUMS.txt")
+    log(f"control {ctx['control_version']}: verifying {ctx['control_path'].name}")
+    if not vr.verify_sha256(ctx["control_path"], ctx["control_sha256"]):
+        raise BuildError(f"control tarball SHA-256 mismatch "
+                         f"(expected {ctx['control_sha256']})")
+    log("  OK (feed sha256)")
+
+    log(f"node {ctx['node_version']}: verifying against the fetch-node.sh digest")
+    if not vr.verify_sha256(ctx["node_path"], ctx["node_digest"]):
+        raise BuildError(f"node archive SHA-256 mismatch "
+                         f"(expected {ctx['node_digest']})")
+    log("  OK (recorded digest)")
+
+
+# --------------------------------------------------------------------------
+# Stage: build-ui
+# --------------------------------------------------------------------------
+
+
+def stage_build_ui(ctx: dict) -> None:
+    work = ctx["source_dir"] / "app" / "host"
+    if not (work / "package.json").exists():
+        raise BuildError(f"app/host not found under {ctx['source_dir']}")
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not npm or not node:
+        raise BuildError("npm/node are required to build the UI "
+                         "(install Node.js >= 24.12)")
+
+    # esbuild 在 Windows 上清理 %TEMP% 临时文件时偶发 “Access is denied”
+    # （ Defender 实时扫描/句柄占用），把 TMP 重定向到项目内目录可显著降低
+    # 共享 %TEMP% 的竞争；失败时也可一键重跑。
+    tmp_dir = BUILD_DIR / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(tmp_dir)
+
+    lock = work / "package-lock.json"
+    lock_sha = vr.sha256_file(lock)[:16] if lock.exists() else "none"
+    marker = work / "node_modules" / ".fn-strata-lock"
+    if (not ctx["force_download"] and marker.exists()
+            and marker.read_text(encoding="utf-8").strip() == lock_sha):
+        log("npm dependencies cached (package-lock unchanged)")
+    else:
+        log("npm ci (first build takes a few minutes)")
+        proc = subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=work,
+                              capture_output=True, text=True, errors="replace",
+                              env=env)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stdout[-4000:] + proc.stderr[-4000:])
+            raise BuildError("npm ci failed (see output above)")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(lock_sha, encoding="utf-8")
+
+    log("vite build --base=./ (official UI source, unmodified)")
+    proc = subprocess.run([npm, "run", "build", "--", "--base=./"], cwd=work,
+                          capture_output=True, text=True, errors="replace",
+                          env=env)
     if proc.returncode != 0:
-        raise BuildError("AppImage extraction failed (see output above)")
-    info_path = PAYLOAD_DIR / "payload-info.json"
-    if not info_path.exists():
-        raise BuildError("extraction produced no payload-info.json")
-    ctx["payload_info"] = json.loads(info_path.read_text(encoding="utf-8"))
-    log(f"payload OK: {ctx['payload_info']}")
+        sys.stderr.write(proc.stdout[-4000:] + proc.stderr[-4000:])
+        raise BuildError("vite build failed (see output above)")
+
+    dist = work / "dist"
+    index = dist / "index.html"
+    if not index.exists():
+        raise BuildError("vite build produced no dist/index.html")
+    html = index.read_text(encoding="utf-8", errors="replace")
+    if re.search(r'(?:src|href)="/assets/', html):
+        raise BuildError("dist/index.html still has root-absolute /assets/ URLs — "
+                         "the --base=./ flag did not take effect")
+    log(f"UI built: {dist} (relative asset URLs verified)")
+    ctx["dist_dir"] = dist
 
 
 # --------------------------------------------------------------------------
@@ -303,59 +369,133 @@ def stage_extract(ctx: dict) -> None:
 # --------------------------------------------------------------------------
 
 
+def _extract_node_binary(tar_path: Path, version: str, dest: Path) -> None:
+    import tarfile
+    member = f"node-v{version}-linux-x64/bin/node"
+    with tarfile.open(tar_path, "r:gz") as tar:
+        try:
+            fh = tar.extractfile(member)
+        except KeyError:
+            raise BuildError(f"node archive has no {member}")
+        if fh is None:
+            raise BuildError(f"cannot read {member} from the node archive")
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / "node"
+        with open(out, "wb") as fh_out:
+            shutil.copyfileobj(fh, fh_out)
+    try:
+        os.chmod(out, 0o755)  # Linux 构建路径直接生效；Windows 上由 pack 后的权限修正兜底
+    except OSError:
+        pass
+
+
+def _extract_control(tar_path: Path, dest: Path) -> None:
+    import tarfile
+    tmp = dest.parent / "_control_tmp"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    with tarfile.open(tar_path, "r:gz") as tar:
+        tar.extractall(tmp, filter="data")
+    # The archive root is the control directory (possibly wrapped in one folder).
+    entries = [p for p in tmp.iterdir()]
+    root = tmp
+    if len(entries) == 1 and entries[0].is_dir():
+        inner = entries[0]
+        if (inner / "BUNDLE.json").exists() or (inner / "strata.py").exists():
+            root = inner
+    if not (root / "BUNDLE.json").exists() and not (root / "strata.py").exists():
+        raise BuildError("control archive layout unexpected (no BUNDLE.json/strata.py)")
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.move(str(root), str(dest))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _stub_payload() -> None:
-    """Create a minimal fake payload so template/pack can be tested without Linux."""
+    """Minimal fake payload for template/pack smoke tests (no UI build)."""
     host = PAYLOAD_DIR / "host"
     (host / "server").mkdir(parents=True, exist_ok=True)
     (host / "server" / "index.mjs").write_text(
-        "// stub for template/pack smoke testing\nconsole.log('stub host');\n",
-        encoding="utf-8")
+        "// stub host for template/pack smoke testing\n", encoding="utf-8")
     (host / "dist").mkdir(parents=True, exist_ok=True)
     (host / "dist" / "index.html").write_text("<!doctype html><title>stub</title>",
                                               encoding="utf-8")
-    (host / "package.json").write_text('{"name":"strata","version":"0.0.0-stub"}',
+    (host / "package.json").write_text('{"name":"strata","version":"0.0.0"}',
                                        encoding="utf-8")
     node = PAYLOAD_DIR / "node"
     node.mkdir(parents=True, exist_ok=True)
     (node / "node").write_text("#!/bin/sh\necho stub-node\n", encoding="utf-8")
     control = PAYLOAD_DIR / "control"
     control.mkdir(parents=True, exist_ok=True)
-    (control / "BUNDLE.json").write_text('{"version":"0.0.0-stub"}', encoding="utf-8")
+    (control / "BUNDLE.json").write_text('{"version":"0.0.0"}', encoding="utf-8")
     (PAYLOAD_DIR / "payload-info.json").write_text(json.dumps({
         "strata_version": "0.0.0", "node_version": "stub",
-        "control_version": "0.0.0-stub", "stub": True}), encoding="utf-8")
+        "control_version": "0.0.0", "stub": True}), encoding="utf-8")
 
 
 def stage_assemble(ctx: dict) -> None:
-    if not PAYLOAD_DIR.exists() or not any(PAYLOAD_DIR.iterdir()):
-        raise BuildError("payload missing; run the extract stage first "
-                         "(or use --stub-payload for a smoke test)")
+    if ctx.get("stub"):
+        _stub_payload()
+    elif not PAYLOAD_DIR.exists() or not any(PAYLOAD_DIR.iterdir()):
+        raise BuildError("payload missing; run fetch/verify/build-ui first")
+
+    # Real payload assembly (skip in stub mode).
+    if not ctx.get("stub"):
+        host_src = ctx["source_dir"] / "app" / "host"
+        for part in ("host", "node", "control"):
+            target = PAYLOAD_DIR / part
+            if target.exists():
+                shutil.rmtree(target)
+        # host: official server source + freshly built dist + package.json
+        (PAYLOAD_DIR / "host").mkdir(parents=True)
+        shutil.copytree(host_src / "server", PAYLOAD_DIR / "host" / "server")
+        shutil.copytree(ctx["dist_dir"], PAYLOAD_DIR / "host" / "dist")
+        shutil.copy2(host_src / "package.json", PAYLOAD_DIR / "host" / "package.json")
+        log("payload: host (official server source + rebuilt dist)")
+        # node: official linux-x64 binary
+        _extract_node_binary(ctx["node_path"], ctx["node_version"],
+                             PAYLOAD_DIR / "node")
+        log(f"payload: node {ctx['node_version']} (linux-x64)")
+        # control: official tarball
+        _extract_control(ctx["control_path"], PAYLOAD_DIR / "control")
+        log(f"payload: control {ctx['control_version']}")
+        log("payload: harness (not included — agent sessions fall back "
+            "to the direct path with a notice, by official design)")
+        info = {
+            "strata_version": ctx["version"],
+            "node_version": ctx["node_version"],
+            "control_version": ctx["control_version"],
+            "source_commit": ctx.get("source_commit", "unknown"),
+            "node_digest": ctx.get("node_digest", ""),
+            "control_sha256": ctx.get("control_sha256", ""),
+        }
+        (PAYLOAD_DIR / "payload-info.json").write_text(
+            json.dumps(info, indent=2), encoding="utf-8")
+
     info = ctx.get("payload_info") or json.loads(
         (PAYLOAD_DIR / "payload-info.json").read_text(encoding="utf-8"))
     ctx["payload_info"] = info
 
-    if FPX_ROOT.exists():
-        shutil.rmtree(FPX_ROOT)
-    FPX_ROOT.mkdir(parents=True)
-    shutil.copytree(TEMPLATE_DIR, FPX_ROOT, dirs_exist_ok=True)
+    if FPK_ROOT.exists():
+        shutil.rmtree(FPK_ROOT)
+    FPK_ROOT.mkdir(parents=True)
+    shutil.copytree(TEMPLATE_DIR, FPK_ROOT, dirs_exist_ok=True)
 
-    # Payload -> app/strata/{host,node,control,harness?,engine-bundle?}
-    strata_dir = FPX_ROOT / "app" / "strata"
+    strata_dir = FPK_ROOT / "app" / "strata"
     strata_dir.mkdir(parents=True, exist_ok=True)
-    for part in ("host", "node", "control", "harness", "engine-bundle"):
+    for part in ("host", "node", "control"):
         src = PAYLOAD_DIR / part
         if src.exists():
             shutil.copytree(src, strata_dir / part, symlinks=True)
-            log(f"payload: {part}")
         else:
-            log(f"payload: {part} (not present, skipped)")
+            raise BuildError(f"payload incomplete: missing {part}/")
     for required in ("host/server/index.mjs", "host/dist/index.html"):
         if not (strata_dir / required).exists():
             raise BuildError(f"payload incomplete: missing {required}")
 
-    # Version: fnpack requires x.y.z[-r] with integer r. Strata releases are
-    # x.y.z, so the fpk version becomes <strata>-<rev> (e.g. 0.2.35-1).
-    strata_version = str(info.get("strata_version") or ctx["version"] or "0.0.0")
+    # Version: fnpack requires x.y.z[-r] with integer r.
+    strata_version = str(info.get("strata_version") or ctx.get("version") or "0.0.0")
     rev = ctx["rev"]
     if re.fullmatch(r"\d+\.\d+\.\d+", strata_version):
         fpk_version = f"{strata_version}-{rev}" if rev > 0 else strata_version
@@ -364,33 +504,33 @@ def stage_assemble(ctx: dict) -> None:
         if rev != 1:
             log(f"WARNING: non-standard Strata version {strata_version!r}; "
                 f"fpk revision {rev} not encoded (fnpack version rules)")
-    manifest_path = FPX_ROOT / "manifest"
+    manifest_path = FPK_ROOT / "manifest"
     text = manifest_path.read_text(encoding="utf-8")
     text = re.sub(r"(?m)^version=.*$", f"version={fpk_version}", text, count=1)
     manifest_path.write_text(text, encoding="utf-8")
     ctx["fpk_version"] = fpk_version
     log(f"manifest version = {fpk_version}")
 
-    # Payload provenance
     provenance = [
         f"strata_version={strata_version}",
         f"control_version={info.get('control_version', 'unknown')}",
         f"node_version={info.get('node_version', 'unknown')}",
-        f"appimage_sha256={ctx.get('appimage_sha256', 'unknown')}",
+        f"source_commit={info.get('source_commit', 'unknown')}",
+        f"control_sha256={info.get('control_sha256', 'unknown')}",
+        f"node_sha256={info.get('node_digest', 'unknown')}",
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]
     (strata_dir / "PAYLOAD-VERSION").write_text("\n".join(provenance) + "\n",
                                                 encoding="utf-8")
 
-    # Build manifest (provenance of every downloaded artifact)
     lines = ["# fn-strata build manifest", ""]
-    for name, path in (("appimage", ctx["appimage_path"]),
+    for name, path in (("feed", CACHE_DIR / "meta" / "strata-feed.json"),
                        ("sha256sums", CACHE_DIR / "meta" / "SHA256SUMS.txt"),
-                       ("feed", CACHE_DIR / "meta" / "strata-feed.json"),
-                       ("feed_sig", CACHE_DIR / "meta" / "strata-feed.json.sig")):
-        if path.exists():
-            lines.append(f"{name}\t{path.name}\tsha256={vr.sha256_file(path)}")
+                       ("control", ctx.get("control_path")),
+                       ("node", ctx.get("node_path"))):
+        if path and Path(path).exists():
+            lines.append(f"{name}\t{Path(path).name}\tsha256={vr.sha256_file(path)}")
     lines += [""] + provenance
     (BUILD_DIR / "MANIFEST.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     log(f"assembled -> {FPK_ROOT.relative_to(REPO_ROOT)}")
@@ -424,7 +564,6 @@ def find_or_get_fnpack(ctx: dict) -> str:
     for candidate in (local / "fnpack.exe", local / "fnpack"):
         if candidate.exists():
             return str(candidate)
-    # Auto-download the official fnpack for this platform.
     pins = ctx.get("pins", {})
     fp = pins.get("fnpack", {})
     version = str(fp.get("version", "1.3.4"))
@@ -444,15 +583,143 @@ def find_or_get_fnpack(ctx: dict) -> str:
     return str(dest)
 
 
+def _control_source_modes(tar_path: Path | None) -> dict[str, int]:
+    """Map control-archive member paths (relative to the control root) to modes."""
+    if tar_path is None or not Path(tar_path).exists():
+        return {}
+    import tarfile
+    modes: dict[str, int] = {}
+    with tarfile.open(tar_path, "r:gz") as tar:
+        members = tar.getmembers()
+        # 与 _extract_control 相同的根探测：唯一顶层目录且含 BUNDLE.json/strata.py
+        roots = {m.name.split("/")[0] for m in members if m.name}
+        prefix = ""
+        if len(roots) == 1:
+            top = next(iter(roots))
+            if any(m.name == f"{top}/BUNDLE.json" or m.name == f"{top}/strata.py"
+                   for m in members):
+                prefix = f"{top}/"
+        for m in members:
+            if not m.name.startswith(prefix) or m.name == prefix:
+                continue
+            rel = m.name[len(prefix):]
+            modes[rel] = m.mode
+    return modes
+
+
+def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
+    """fnpack on Windows writes every file as 0666 (no exec bits). Rewrite the
+    fpk's tar entries with correct modes: lifecycle scripts and the node binary
+    become executable; control executables keep the modes from the official
+    tarball; everything else is a plain 0644 file / 0755 directory."""
+    import io
+    import tarfile
+
+    ctrl_modes = _control_source_modes(control_src)
+
+    def inner_mode(name: str, is_dir: bool) -> int:
+        if is_dir:
+            return 0o755
+        if name == "strata/node/node":
+            return 0o755
+        if name.startswith("strata/control/"):
+            rel = name[len("strata/control/"):]
+            src = ctrl_modes.get(rel)
+            if src is not None and (src & 0o111):
+                return 0o755
+            return 0o644
+        return 0o644
+
+    # 1) Rewrite the inner app.tgz with corrected modes.
+    with tarfile.open(fpk_path, "r:gz") as outer:
+        outer_entries = []
+        app_bytes = None
+        for m in outer.getmembers():
+            data = None
+            if m.isfile():
+                fh = outer.extractfile(m)
+                data = fh.read() if fh is not None else b""
+            outer_entries.append((m, data))
+            if m.name == "app.tgz" and data:
+                app_bytes = data
+
+    if app_bytes is not None:
+        new_app = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(app_bytes), mode="r:gz") as inner_in, \
+             tarfile.open(fileobj=new_app, mode="w:gz") as inner_out:
+            for m in inner_in.getmembers():
+                ni = tarfile.TarInfo(m.name)
+                ni.type = m.type
+                ni.mode = inner_mode(m.name, m.isdir())
+                ni.mtime = m.mtime
+                ni.uid = ni.gid = 0
+                ni.uname = ni.gname = "root"
+                if m.isfile():
+                    fh = inner_in.extractfile(m)
+                    inner_out.addfile(ni, fh)
+                else:
+                    inner_out.addfile(ni)
+        app_bytes = new_app.getvalue()
+
+    # 2) Rewrite the outer fpk tar with corrected top-level modes.
+    tmp_path = fpk_path.with_suffix(".fpk.fixtmp")
+    with tarfile.open(tmp_path, "w:gz") as outer_out:
+        for m, data in outer_entries:
+            nm = tarfile.TarInfo(m.name)
+            nm.type = m.type
+            if m.isdir():
+                nm.mode = 0o755
+            elif m.name.startswith(("cmd/", "wizard/")):
+                nm.mode = 0o755  # 生命周期脚本必须可执行
+            else:
+                nm.mode = 0o644
+            nm.mtime = m.mtime
+            nm.uid = nm.gid = 0
+            nm.uname = nm.gname = "root"
+            if m.name == "app.tgz" and app_bytes is not None:
+                data = app_bytes
+                nm.size = len(data)
+            if m.isfile():
+                outer_out.addfile(nm, io.BytesIO(data or b""))
+            else:
+                outer_out.addfile(nm)
+    os.replace(tmp_path, fpk_path)
+    log(f"permissions fixed: {fpk_path.name} "
+        f"(cmd/wizard 0755, node+control execs 0755, files 0644, dirs 0755)")
+
+
+def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
+    """Snapshot every *.fpk under build/ and the repo root (mtime, size)."""
+    out: dict[Path, tuple[float, int]] = {}
+    for pattern_dir in (BUILD_DIR, REPO_ROOT):
+        if not pattern_dir.exists():
+            continue
+        for p in pattern_dir.glob("*.fpk"):
+            try:
+                st = p.stat()
+                out[p.resolve()] = (st.st_mtime, st.st_size)
+            except OSError:
+                pass
+    return out
+
+
 def stage_pack(ctx: dict) -> None:
     fnpack = find_or_get_fnpack(ctx)
+    # fpk_version 通常由 assemble 设置；单独跑 --stage pack 时从 manifest 读取。
+    if "fpk_version" not in ctx:
+        manifest_path = FPK_ROOT / "manifest"
+        m = re.search(r"(?m)^version=(\S+)\s*$",
+                      manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+        if not m:
+            raise BuildError("cannot determine fpk version (run assemble first)")
+        ctx["fpk_version"] = m.group(1)
+
     log(f"running fnpack build --nosign --directory {FPK_ROOT}")
-    # Keep fnpack's scratch inside the build dir (hermetic builds; also works
-    # in sandboxes that deny writes to the system temp area).
     tmp_dir = BUILD_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(tmp_dir)
+    before = _scan_fpk_files()
     proc = subprocess.run(
         [fnpack, "build", "--nosign", "--directory", str(FPK_ROOT)],
         cwd=str(REPO_ROOT), capture_output=True, text=True, errors="replace",
@@ -462,23 +729,168 @@ def stage_pack(ctx: dict) -> None:
     if proc.returncode != 0:
         raise BuildError("fnpack build failed (see output above)")
 
-    # Locate the produced .fpk (fnpack may place it in cwd or the directory).
-    candidates = sorted(BUILD_DIR.glob("*.fpk"), key=lambda p: p.stat().st_mtime,
-                        reverse=True) + sorted(REPO_ROOT.glob("*.fpk"),
-                                               key=lambda p: p.stat().st_mtime,
-                                               reverse=True)
-    if not candidates:
-        raise BuildError("fnpack reported success but no .fpk file was found")
-    produced = candidates[0]
+    # 只认 fnpack 本次新建/改写的文件（避免被历史残留包遮蔽或误删）。
+    after = _scan_fpk_files()
+    fresh = {p: meta for p, meta in after.items() if before.get(p) != meta}
+    if not fresh:
+        raise BuildError("fnpack reported success but produced no new/changed .fpk")
+    produced = max(fresh, key=lambda p: after[p][0])
     final = BUILD_DIR / f"strata-{ctx['fpk_version']}.fpk"
     if produced.resolve() != final.resolve():
+        final.unlink(missing_ok=True)
         shutil.move(str(produced), str(final))
+    # 清理 fnpack 本次产生的其他重复文件（不动历史文件）。
+    for p in fresh:
+        if p.resolve() != final.resolve() and p.exists():
+            p.unlink(missing_ok=True)
     size_mb = final.stat().st_size / 1e6
     log(f"built: {final.relative_to(REPO_ROOT)} ({size_mb:.1f} MB)")
-    # Keep stray fpk files out of the repo root.
-    for stray in REPO_ROOT.glob("*.fpk"):
-        if stray.resolve() != final.resolve():
-            stray.unlink(missing_ok=True)
+
+    # fnpack（尤其 Windows 版）把所有文件写成 0666、无可执行位：node 二进制、
+    # 生命周期脚本、control 可执行文件会因此无法运行。打包后重写 tar 权限。
+    control_src = ctx.get("control_path")
+    if not control_src:
+        matches = sorted(CACHE_DIR.glob("strata-control-*-linux-x86_64.tar.gz"))
+        control_src = matches[-1] if matches else None
+    _fix_fpk_permissions(final, control_src)
+
+
+# --------------------------------------------------------------------------
+# Stage: smoke (local, optional)
+# --------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _http_probe(url: str, timeout: int = 10) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except Exception:
+        return 0, ""
+
+
+def stage_smoke(ctx: dict) -> None:
+    if ctx.get("stub"):
+        log("smoke: skipped in stub mode (no real host)")
+        return
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node:
+        raise BuildError("node is required for the smoke test")
+    host_root = FPK_ROOT / "app" / "strata" / "host"
+    shim = FPK_ROOT / "app" / "shim" / "gateway.mjs"
+    if not (host_root / "server" / "index.mjs").exists() or not shim.exists():
+        raise BuildError("smoke needs the assembled fpk-root (run after assemble)")
+
+    smoke_home = CACHE_DIR / "smoke-home"
+    if smoke_home.exists():
+        shutil.rmtree(smoke_home, ignore_errors=True)
+    smoke_home.mkdir(parents=True)
+    port = _free_port()
+    shim_port = _free_port()
+
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(smoke_home),
+        "XDG_STATE_HOME": str(smoke_home / "state"),
+        "XDG_CACHE_HOME": str(smoke_home / "cache"),
+        "XDG_DATA_HOME": str(smoke_home / "data"),
+        "STRATA_WORKSPACE": str(smoke_home / "workspace"),
+        "STRATA_PORT": str(port),
+        "STRATA_BIND": "127.0.0.1",
+        "STRATA_CONTROL_DIR": str(host_root.parent / "control"),
+    })
+    log(f"smoke: booting host on 127.0.0.1:{port} (no engine; UI/API surface only)")
+    host_proc = subprocess.Popen(
+        [node, str(host_root / "server" / "index.mjs"),
+         "--dist", str(host_root / "dist")],
+        cwd=str(host_root), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    failures: list[str] = []
+    try:
+        ready = False
+        for _ in range(30):
+            time.sleep(1)
+            status, body = _http_probe(f"http://127.0.0.1:{port}/")
+            if status == 200:
+                ready = True
+                break
+            if host_proc.poll() is not None:
+                break
+        if not ready:
+            out = ""
+            if host_proc.stdout:
+                try:
+                    out = host_proc.stdout.read()
+                except Exception:
+                    pass
+            failures.append(f"host did not serve / on :{port} (exit={host_proc.poll()})\n{out[-2000:]}")
+        else:
+            log("  host serves / (200)")
+            if './assets/' not in body and 'href="/assets/' in body:
+                failures.append("served index.html has root-absolute asset URLs")
+            status, body2 = _http_probe(f"http://127.0.0.1:{port}/api/native")
+            log(f"  GET /api/native -> {status}")
+            if status not in (200, 401):
+                failures.append(f"/api/native returned {status}")
+
+        log(f"smoke: booting gateway shim (tcp :{shim_port} -> :{port})")
+        shim_proc = subprocess.Popen(
+            [node, str(shim), "--tcp", str(shim_port),
+             "--target", f"127.0.0.1:{port}", "--prefix", GATEWAY_PREFIX],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            shim_ready = False
+            for _ in range(15):
+                time.sleep(0.5)
+                try:
+                    with socket.create_connection(("127.0.0.1", shim_port), timeout=1):
+                        shim_ready = True
+                        break
+                except OSError:
+                    pass
+            if not shim_ready:
+                failures.append("shim did not listen")
+            else:
+                status, body = _http_probe(
+                    f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/")
+                log(f"  GET {GATEWAY_PREFIX}/ via shim -> {status}")
+                if status != 200:
+                    failures.append(f"shim proxy of {GATEWAY_PREFIX}/ returned {status}")
+                elif "__STRATA_HOST__" not in body:
+                    failures.append("shim did not inject the __STRATA_HOST__ adapter")
+                status, body = _http_probe(
+                    f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/api/native")
+                log(f"  GET {GATEWAY_PREFIX}/api/native via shim -> {status}")
+                if status not in (200, 401):
+                    failures.append(f"shim proxy of /api/native returned {status}")
+        finally:
+            if shim_proc.poll() is None:
+                shim_proc.terminate()
+                try:
+                    shim_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    shim_proc.kill()
+    finally:
+        if host_proc.poll() is None:
+            host_proc.terminate()
+            try:
+                host_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                host_proc.kill()
+
+    if failures:
+        for f in failures:
+            print(f"[smoke] FAIL: {f}", file=sys.stderr)
+        raise BuildError("smoke test failed")
+    log("smoke: all checks passed")
 
 
 # --------------------------------------------------------------------------
@@ -488,25 +900,29 @@ def stage_pack(ctx: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     global args
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", help="Strata version to build (default: pins.toml or latest)")
-    parser.add_argument("--rev", type=int, help="fpk revision appended to the version "
-                        "(default: pins.toml fpk.rev or 1)")
-    parser.add_argument("--stage", action="append", choices=[
-        "fetch", "verify", "extract", "assemble", "pack"],
-        help="stage to run (repeatable; default: all)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", help="Strata version to build "
+                        "(default: pins.toml or latest)")
+    parser.add_argument("--rev", type=int, help="fpk revision (fpk version = "
+                        "<strata>-<rev>; default: pins.toml fpk.rev or 1)")
+    parser.add_argument("--stage", action="append",
+                        choices=["fetch", "verify", "build-ui", "assemble",
+                                 "pack", "smoke"],
+                        help="stage to run (repeatable; default: all but smoke)")
+    parser.add_argument("--smoke", action="store_true",
+                        help="also run the local smoke test (host + shim)")
     parser.add_argument("--cache", help=f"download cache dir (default: {CACHE_DIR})")
     parser.add_argument("--fnpack", help="path to the fnpack executable")
     parser.add_argument("--no-feed-verify", action="store_true",
                         help="skip the strata-feed.json Ed25519 check (not recommended)")
     parser.add_argument("--force-download", action="store_true",
-                        help="re-download even when cached files exist")
+                        help="re-download / re-clone even when cached")
     parser.add_argument("--no-download", action="store_true",
                         help="never download; fail if something is missing")
     parser.add_argument("--stub-payload", action="store_true",
-                        help="TEST ONLY: use a fake payload to smoke-test the template "
-                        "and fnpack steps without Linux")
+                        help="TEST ONLY: fake payload to smoke-test the template "
+                        "and fnpack steps without building the UI")
     args = parser.parse_args(argv)
 
     pins = load_pins()
@@ -516,26 +932,18 @@ def main(argv: list[str] | None = None) -> int:
         "no_feed_verify": args.no_feed_verify,
         "force_download": args.force_download,
         "no_download": args.no_download,
+        "stub": args.stub_payload,
         "rev": args.rev if args.rev is not None else int(
             pins.get("fpk", {}).get("rev", 1)),
     }
 
-    stages = args.stage or ["fetch", "verify", "extract", "assemble", "pack"]
     if args.stub_payload:
-        # Stub mode skips download/verify/extract; assemble+pack only.
-        stages = [s for s in stages if s in ("assemble", "pack")] or ["assemble", "pack"]
+        stages = ["assemble", "pack"]
         ctx["version"] = "0.0.0"
-        ctx["appimage_path"] = CACHE_DIR / "stub.AppImage"
-        ctx["appimage_name"] = "stub"
-
-    if "fetch" in stages or "verify" in stages:
-        version, latest = resolve_version(pins, args)
-        ctx["version"] = version
-        plat = latest.get("platforms", {}).get("linux-x86_64", {})
-        if plat.get("url"):
-            ctx["appimage_url"] = plat["url"]
-            ctx["appimage_name"] = plat["url"].rsplit("/", 1)[-1]
-        log(f"Strata version: {version}" + (" (latest)" if not ctx.get("version_pinned") else ""))
+    else:
+        stages = args.stage or ["fetch", "verify", "build-ui", "assemble", "pack"]
+        ctx["version"] = resolve_version(pins, args)
+        log(f"Strata version: {ctx['version']}")
 
     try:
         if "fetch" in stages:
@@ -544,17 +952,14 @@ def main(argv: list[str] | None = None) -> int:
             stage_fetch(ctx)
         if "verify" in stages:
             stage_verify(ctx)
-            appimage = ctx["appimage_path"]
-            if appimage.exists():
-                ctx["appimage_sha256"] = vr.sha256_file(appimage)
-        if args.stub_payload and ("assemble" in stages or "pack" in stages):
-            _stub_payload()
-        if "extract" in stages and not args.stub_payload:
-            stage_extract(ctx)
+        if "build-ui" in stages:
+            stage_build_ui(ctx)
         if "assemble" in stages:
             stage_assemble(ctx)
         if "pack" in stages:
             stage_pack(ctx)
+        if "smoke" in stages or args.smoke:
+            stage_smoke(ctx)
     except BuildError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         return 1
