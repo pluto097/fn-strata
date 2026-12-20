@@ -52,6 +52,13 @@ python tools/fpk-build/verify_release.py --selftest
 
 任何一步失败即中止，不产出包。
 
+**重要——fnpack 的 manifest checksum**：fnpack 打包时会在 manifest 中写入
+`checksum = md5(app.tgz)`，fnOS 安装时校验该值。Windows 版 fnpack 把所有文件
+写成 0666（无可执行位），管线在打包后重写 tar 权限（node/control 可执行文件、
+cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做完整性自检
+（条目、size、可执行位、checksum 一致性）——缺任何一步都会导致安装报
+“不是有效的 fpk 安装包”或运行时无法启动。
+
 ## 历史说明
 
 v1 采用“官方 AppImage 解包”路线（需 Linux/WSL 解 squashfs）。v2 改为源码

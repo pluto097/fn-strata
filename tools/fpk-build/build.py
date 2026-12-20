@@ -611,14 +611,18 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
     """fnpack on Windows writes every file as 0666 (no exec bits). Rewrite the
     fpk's tar entries with correct modes: lifecycle scripts and the node binary
     become executable; control executables keep the modes from the official
-    tarball; everything else is a plain 0644 file / 0755 directory."""
+    tarball; everything else is a plain 0644 file / 0755 directory.
+
+    实现要点：复用原始 TarInfo 对象、只改 mode（保留 size/type/mtime/uid 等
+    全部元数据），并沿用原包的 tar 格式——手工重建 TarInfo 极易丢字段
+    （历史上就因漏掉 size 产出过空文件包）。"""
     import io
     import tarfile
 
     ctrl_modes = _control_source_modes(control_src)
 
-    def inner_mode(name: str, is_dir: bool) -> int:
-        if is_dir:
+    def inner_mode(name: str, member) -> int:
+        if member.isdir():
             return 0o755
         if name == "strata/node/node":
             return 0o755
@@ -630,8 +634,16 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
             return 0o644
         return 0o644
 
-    # 1) Rewrite the inner app.tgz with corrected modes.
+    def outer_mode(name: str, member) -> int:
+        if member.isdir():
+            return 0o755
+        if name.startswith(("cmd/", "wizard/")):
+            return 0o755  # 生命周期脚本必须可执行
+        return 0o644
+
+    # 1) 读入整个 fpk（条目 + 数据），记录原 tar 格式。
     with tarfile.open(fpk_path, "r:gz") as outer:
+        fmt = outer.format
         outer_entries = []
         app_bytes = None
         for m in outer.getmembers():
@@ -643,49 +655,120 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
             if m.name == "app.tgz" and data:
                 app_bytes = data
 
-    if app_bytes is not None:
-        new_app = io.BytesIO()
-        with tarfile.open(fileobj=io.BytesIO(app_bytes), mode="r:gz") as inner_in, \
-             tarfile.open(fileobj=new_app, mode="w:gz") as inner_out:
+    if app_bytes is None:
+        raise BuildError("fpk contains no app.tgz — refusing to rewrite")
+
+    # 2) 重写内层 app.tgz：复用成员 TarInfo，仅改 mode。
+    new_app = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(app_bytes), mode="r:gz") as inner_in:
+        inner_fmt = inner_in.format
+        with tarfile.open(fileobj=new_app, mode="w:gz", format=inner_fmt) as inner_out:
             for m in inner_in.getmembers():
-                ni = tarfile.TarInfo(m.name)
-                ni.type = m.type
-                ni.mode = inner_mode(m.name, m.isdir())
-                ni.mtime = m.mtime
-                ni.uid = ni.gid = 0
-                ni.uname = ni.gname = "root"
+                m.mode = inner_mode(m.name, m)
                 if m.isfile():
                     fh = inner_in.extractfile(m)
-                    inner_out.addfile(ni, fh)
+                    if fh is None:
+                        raise BuildError(f"cannot read app.tgz member {m.name}")
+                    inner_out.addfile(m, fh)
                 else:
-                    inner_out.addfile(ni)
-        app_bytes = new_app.getvalue()
+                    inner_out.addfile(m)
+    app_bytes = new_app.getvalue()
 
-    # 2) Rewrite the outer fpk tar with corrected top-level modes.
+    # 3) fnpack 在 manifest 里写入 checksum = md5(app.tgz)，fnOS 安装时校验。
+    #    app.tgz 被重写后必须同步更新 checksum，否则安装报“不是有效的 fpk”。
+    import hashlib
+    import re as _re
+    new_checksum = hashlib.md5(app_bytes).hexdigest().encode()
+    patched_manifest = False
+    for i, (m, data) in enumerate(outer_entries):
+        if m.name == "manifest" and data:
+            patched, n = _re.subn(
+                rb'(checksum\s*=\s*)([0-9a-f]{32})',
+                rb'\g<1>' + new_checksum, data, count=1)
+            if n != 1:
+                raise BuildError("fpk manifest has no checksum field to update — "
+                                 "unexpected fnpack output")
+            outer_entries[i] = (m, patched)
+            patched_manifest = True
+    if not patched_manifest:
+        raise BuildError("fpk has no manifest member — unexpected")
+
+    # 4) 重写外层 fpk：复用条目 TarInfo，仅改 mode；app.tgz 用新字节。
     tmp_path = fpk_path.with_suffix(".fpk.fixtmp")
-    with tarfile.open(tmp_path, "w:gz") as outer_out:
+    with tarfile.open(tmp_path, "w:gz", format=fmt) as outer_out:
         for m, data in outer_entries:
-            nm = tarfile.TarInfo(m.name)
-            nm.type = m.type
-            if m.isdir():
-                nm.mode = 0o755
-            elif m.name.startswith(("cmd/", "wizard/")):
-                nm.mode = 0o755  # 生命周期脚本必须可执行
-            else:
-                nm.mode = 0o644
-            nm.mtime = m.mtime
-            nm.uid = nm.gid = 0
-            nm.uname = nm.gname = "root"
-            if m.name == "app.tgz" and app_bytes is not None:
+            m.mode = outer_mode(m.name, m)
+            if m.name == "app.tgz":
                 data = app_bytes
-                nm.size = len(data)
+                m.size = len(data)  # 重新压缩后字节数会变，必须同步 size
             if m.isfile():
-                outer_out.addfile(nm, io.BytesIO(data or b""))
+                if data is None:
+                    raise BuildError(f"fpk member {m.name} has no data")
+                outer_out.addfile(m, io.BytesIO(data))
             else:
-                outer_out.addfile(nm)
+                outer_out.addfile(m)
     os.replace(tmp_path, fpk_path)
     log(f"permissions fixed: {fpk_path.name} "
         f"(cmd/wizard 0755, node+control execs 0755, files 0644, dirs 0755)")
+
+
+def _verify_fpk(fpk_path: Path) -> None:
+    """打包后完整性自检：防止“空文件包”一类回归（曾致 fnOS 报
+    “不是有效的 fpk 安装包”）。"""
+    import tarfile
+    with tarfile.open(fpk_path, "r:gz") as t:
+        members = {m.name: m for m in t.getmembers()}
+        for required in ("manifest", "cmd/main", "app.tgz", "config/privilege",
+                         "config/resource", "ICON.PNG", "ICON_256.PNG"):
+            if required not in members:
+                raise BuildError(f"fpk integrity: missing {required}")
+        for name in ("manifest", "cmd/main", "config/privilege"):
+            if members[name].size <= 0:
+                raise BuildError(f"fpk integrity: {name} is empty (size=0)")
+        if members["cmd/main"].mode & 0o111 == 0:
+            raise BuildError("fpk integrity: cmd/main is not executable")
+        if members["app.tgz"].size < 50 * 1024 * 1024:
+            raise BuildError(f"fpk integrity: app.tgz suspiciously small "
+                             f"({members['app.tgz'].size} bytes)")
+        fh = t.extractfile(members["app.tgz"])
+        if fh is None:
+            raise BuildError("fpk integrity: cannot read app.tgz")
+        with tarfile.open(fileobj=fh, mode="r:gz") as inner:
+            imembers = {m.name: m for m in inner.getmembers()}
+            for required in ("strata/host/server/index.mjs", "strata/host/dist/index.html",
+                             "strata/node/node", "shim/gateway.mjs", "ui/config",
+                             "config/strata.env.example", "strata/PAYLOAD-VERSION"):
+                if required not in imembers:
+                    raise BuildError(f"fpk integrity: app.tgz missing {required}")
+            node = imembers["strata/node/node"]
+            if node.size < 40 * 1024 * 1024:
+                raise BuildError(f"fpk integrity: node binary too small ({node.size})")
+            if node.mode & 0o111 == 0:
+                raise BuildError("fpk integrity: node binary is not executable")
+    # 抽查真实内容：manifest 可解析 + checksum 与 app.tgz 一致（fnOS 安装校验）
+    import hashlib
+    import re as _re
+    with tarfile.open(fpk_path, "r:gz") as t:
+        fh = t.extractfile(t.getmember("manifest"))
+        manifest_bytes = fh.read() if fh else b""
+        app_md5 = hashlib.md5()
+        fh2 = t.extractfile(t.getmember("app.tgz"))
+        while True:
+            chunk = fh2.read(1 << 20)
+            if not chunk:
+                break
+            app_md5.update(chunk)
+    if b"appname" not in manifest_bytes or b"strata" not in manifest_bytes:
+        raise BuildError("fpk integrity: manifest content unexpected")
+    m = _re.search(rb'checksum\s*=\s*([0-9a-f]{32})', manifest_bytes)
+    if not m:
+        raise BuildError("fpk integrity: manifest has no checksum field")
+    if m.group(1).decode() != app_md5.hexdigest():
+        raise BuildError(f"fpk integrity: manifest checksum "
+                         f"{m.group(1).decode()} != md5(app.tgz) {app_md5.hexdigest()} "
+                         f"— fnOS would reject this package")
+    log("fpk integrity check: OK (entries, sizes, exec bits, app.tgz members, "
+        "checksum==md5(app.tgz))")
 
 
 def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
@@ -753,6 +836,7 @@ def stage_pack(ctx: dict) -> None:
         matches = sorted(CACHE_DIR.glob("strata-control-*-linux-x86_64.tar.gz"))
         control_src = matches[-1] if matches else None
     _fix_fpk_permissions(final, control_src)
+    _verify_fpk(final)
 
 
 # --------------------------------------------------------------------------
