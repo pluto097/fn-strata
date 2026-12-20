@@ -92,6 +92,10 @@ setup_env() {
   export STRATA_BIND="0.0.0.0"
   export STRATA_APP_VERSION="${TRIM_APPVER:-dev}"
   export STRATA_PACKAGED="1"
+  # 真实引擎模式：models/catalog 只认 STRATA_REAL_ENGINE（STRATA_PACKAGED 仅影响
+  # inference 层）。不设则 host 跑演示模式——引擎目录给演示变体、横幅提示
+  # "set STRATA_REAL_ENGINE=1"。NAS 真实部署必须开启。
+  export STRATA_REAL_ENGINE="1"
   export STRATA_CONTROL_DIR="${STRATA_DIR}/control"
   [ -n "${TRIM_API_TOKEN:-}" ] && export TRIM_API_TOKEN
 

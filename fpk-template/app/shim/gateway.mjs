@@ -86,9 +86,23 @@ const ADAPTER =
   `if(u.charAt(0)==="/")return fixPath(u);` +
   `try{var x=new URL(u,location.href);if(x.origin===location.origin){var p=fixPath(x.pathname);if(p!==x.pathname){x.pathname=p;return x.toString();}}}catch(e){}` +
   `return u;}` +
+  `function strataToken(){var m=document.querySelector('meta[name="strata-token"]');return m?(m.getAttribute("content")||""):"";}` +
   `var of=window.fetch;if(of){window.fetch=function(i,init){` +
   `if(typeof i==="string")i=fixUrl(i);` +
   `else if(typeof URL==="function"&&i instanceof URL)i=fixUrl(i.href);` +
+  // 官方 UI 的 needsToken() 只认根路径 /api/，网关前缀下（/app/strata/api/）永不
+  // 匹配、不会加 x-strata-token，导致一切变更请求 403 bad-token。这里按前缀补上。
+  `var m=String((init&&init.method)||(i&&typeof i.method==="string"?i.method:"GET")).toUpperCase();` +
+  `if(m!=="GET"&&m!=="HEAD"&&m!=="OPTIONS"){` +
+  `var tok=strataToken();` +
+  `if(tok){try{` +
+  `var src=typeof i==="string"?i:((i instanceof URL)?i.href:((i&&typeof i.url==="string")?i.url:""));` +
+  `var u=new URL(src,location.href);` +
+  `if(u.origin===location.origin&&(u.pathname===P+"/api"||u.pathname.indexOf(P+"/api/")===0)){` +
+  `var ni=Object.assign({},init);` +
+  `var h=new Headers(ni.headers||(i&&i.headers));` +
+  `h.set("x-strata-token",tok);ni.headers=h;init=ni;` +
+  `}}catch(e){}}}` +
   `return of.call(this,i,init);};}` +
   `var oe=window.EventSource;if(oe){window.EventSource=function(u,init){return new oe(fixUrl(typeof u==="string"?u:String(u)),init);};}` +
   `})();</script>`;
@@ -146,6 +160,12 @@ const server = http.createServer((req, res) => {
 
     const headers = { ...req.headers };
     for (const h of HOP_HEADERS) delete headers[h];
+    // 不带 Origin 的请求（导航/资源加载）剥掉 sec-fetch-site：fnOS 桌面与网关
+    // 可能不同源/不同端口，浏览器会发 cross-site/same-site，使 host 的
+    // mayHaveToken() 返回 false、不注入 token meta（UI 于是读不到 x-strata-token，
+    // 一切 /api 变更 403）。剥掉后 mayHaveToken 必为 true。带 Origin 的 API 变更
+    // 请求保留全部头——CSRF 防护（bad-origin/bad-site）不变，token 由 ADAPTER 补。
+    if (req.headers.origin === undefined) delete headers['sec-fetch-site'];
     // Host 头策略：带 Origin 的请求（UI 的 API 调用）用 Origin 的 authority 作为
     // Host，确保 App Host 的同源校验（origin == host）通过；导航请求保持原 Host。
     if (req.headers.origin) {

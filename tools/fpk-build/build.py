@@ -961,13 +961,61 @@ def stage_smoke(ctx: dict) -> None:
                 log(f"  GET {GATEWAY_PREFIX}/ via shim -> {status}")
                 if status != 200:
                     failures.append(f"shim proxy of {GATEWAY_PREFIX}/ returned {status}")
-                elif "__STRATA_HOST__" not in body:
-                    failures.append("shim did not inject the __STRATA_HOST__ adapter")
+                else:
+                    if "__STRATA_HOST__" not in body:
+                        failures.append("shim did not inject the __STRATA_HOST__ adapter")
+                    if 'name="strata-token"' not in body:
+                        failures.append("host token meta missing from served page "
+                                        "(mayHaveToken injection broken)")
+                    if "x-strata-token" not in body:
+                        failures.append("adapter token logic missing from served page")
                 status, body = _http_probe(
                     f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/api/native")
                 log(f"  GET {GATEWAY_PREFIX}/api/native via shim -> {status}")
                 if status not in (200, 401):
                     failures.append(f"shim proxy of /api/native returned {status}")
+
+                # --- token 链路回归（用户故障：网关下 /api 变更一律 403 bad-token）---
+                import http.client
+                import re as _re
+
+                def _raw(method, path, headers=None):
+                    c = http.client.HTTPConnection("127.0.0.1", shim_port, timeout=5)
+                    c.request(method, path, headers=headers or {})
+                    r = c.getresponse()
+                    b = r.read().decode("utf-8", "replace")
+                    st = r.status
+                    c.close()
+                    return st, b
+
+                # 1) 带 Sec-Fetch-Site: cross-site（无 Origin）的导航：shim 必须剥掉它，
+                #    否则 host mayHaveToken=false、不注入 token meta（UI 读不到 token）。
+                st, b = _raw("GET", GATEWAY_PREFIX + "/",
+                             {"Sec-Fetch-Site": "cross-site", "Accept": "text/html"})
+                if 'name="strata-token"' not in b:
+                    failures.append("navigation with Sec-Fetch-Site:cross-site lost the "
+                                    "token meta (shim did not strip sec-fetch-site)")
+                else:
+                    log("  GET (Sec-Fetch-Site:cross-site) -> token meta present OK")
+
+                # 2) 提取 token 验证守卫：带正确 token 的 /api 变更不再 403 bad-token，
+                #    缺 token 的仍 403。用不存在的路径避免副作用（404 vs 403 区分）。
+                m = _re.search(r'name="strata-token" content="([0-9a-f]{64})"', b)
+                if not m:
+                    failures.append("could not extract token meta for guard test")
+                else:
+                    tok = m.group(1)
+                    probe_path = GATEWAY_PREFIX + "/api/__smoke_guard_probe"
+                    st_ok, _ = _raw("POST", probe_path,
+                                    {"Origin": "http://127.0.0.1", "x-strata-token": tok})
+                    st_no, _ = _raw("POST", probe_path, {"Origin": "http://127.0.0.1"})
+                    if st_ok == 403:
+                        failures.append("valid token still rejected with 403 "
+                                        "(guard/shim token path broken)")
+                    if st_no != 403:
+                        failures.append(f"missing token expected 403 bad-token, got {st_no}")
+                    if st_ok != 403 and st_no == 403:
+                        log(f"  guard: valid token -> {st_ok} (passed), missing -> 403 OK")
         finally:
             if shim_proc.poll() is None:
                 shim_proc.terminate()
