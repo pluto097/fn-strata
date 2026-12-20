@@ -184,6 +184,27 @@ def resolve_version(pins: dict, args) -> str:
     return version
 
 
+def effective_rev(pins: dict, version: str, cli_rev: int | None) -> int:
+    """fpk 修订号：默认 0 → fpk 版本就是 Strata 版本（如 0.2.36，无后缀）。
+
+    只有"同一个 Strata 版本需要重新打包"（模板/脚本改动）时才加后缀：
+    pins `[fpk] rev` 只对 `rev_for` 指定的 Strata 版本生效（如 rev_for=0.2.35,
+    rev=8 → 0.2.35-8）。上游发新版（如 0.2.36）时 rev_for 不匹配 → 自动回到 0。
+    命令行 --rev 始终优先。
+    """
+    if cli_rev is not None:
+        return int(cli_rev)
+    fpk = pins.get("fpk", {}) or {}
+    try:
+        rev = int(fpk.get("rev", 0) or 0)
+    except (TypeError, ValueError):
+        rev = 0
+    rev_for = str(fpk.get("rev_for", "") or "").strip()
+    if rev > 0 and (not rev_for or rev_for == version):
+        return rev
+    return 0
+
+
 # --------------------------------------------------------------------------
 # Stage: fetch
 # --------------------------------------------------------------------------
@@ -1244,17 +1265,19 @@ def main(argv: list[str] | None = None) -> int:
         "force_download": args.force_download,
         "no_download": args.no_download,
         "stub": args.stub_payload,
-        "rev": args.rev if args.rev is not None else int(
-            pins.get("fpk", {}).get("rev", 1)),
     }
 
     if args.stub_payload:
         stages = ["assemble", "pack"]
         ctx["version"] = "0.0.0"
+        ctx["rev"] = effective_rev(pins, ctx["version"], args.rev)
     else:
         stages = args.stage or ["fetch", "verify", "build-ui", "assemble", "pack"]
         ctx["version"] = resolve_version(pins, args)
+        ctx["rev"] = effective_rev(pins, ctx["version"], args.rev)
         log(f"Strata version: {ctx['version']}")
+        log("fpk version: " + (f"{ctx['version']}-{ctx['rev']}"
+                               if ctx["rev"] > 0 else ctx["version"]))
 
     try:
         if "fetch" in stages:

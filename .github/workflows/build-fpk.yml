@@ -61,7 +61,7 @@ jobs:
           # UI 构建要求 Node >= 24.12（与 Strata 官方 fetch-node.sh 钉定版本一致）
           node-version: "24"
 
-      - name: Resolve target Strata version and fpk revision
+      - name: Resolve target Strata version and fpk version
         id: target
         run: |
           if [ -n "${{ inputs.strata_version }}" ]; then
@@ -72,19 +72,27 @@ jobs:
           fi
           REV="${{ inputs.rev }}"
           if [ -z "$REV" ]; then
-            REV=$(python -c "import tomllib; print(tomllib.load(open('tools/fpk-build/pins.toml','rb'))['fpk']['rev'])")
+            # effective_rev: 默认 0 → fpk 版本就是 Strata 版本（0.2.36，无后缀）；
+            # pins 的 rev 只对 rev_for 指定的版本生效（同版本重建）。
+            REV=$(python -c "import sys; sys.path.insert(0,'tools/fpk-build'); import build; print(build.effective_rev(build.load_pins(), '$V', None))")
           fi
-          echo "Strata version: $V, fpk revision: $REV"
+          if [ "$REV" = "0" ] || [ -z "$REV" ]; then
+            REV="0"; FPKV="$V"
+          else
+            FPKV="${V}-${REV}"
+          fi
+          echo "Strata version: $V | fpk version: $FPKV"
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
-          echo "tag=fn-strata-${V}-${REV}" >> "$GITHUB_OUTPUT"
+          echo "fpk_version=$FPKV" >> "$GITHUB_OUTPUT"
+          echo "tag=fn-strata-${FPKV}" >> "$GITHUB_OUTPUT"
 
       - name: Check whether this fpk version was already released
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="fn-strata-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}"
+          TAG="${{ steps.target.outputs.tag }}"
           if [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists — nothing to do."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -115,7 +123,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: fn-strata-fpk-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}
+          name: fn-strata-fpk-${{ steps.target.outputs.fpk_version }}
           path: |
             build/*.fpk
             build/MANIFEST.txt
@@ -127,8 +135,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           FPK=$(ls build/fn-strata-*.fpk | head -n1)
-          TAG="fn-strata-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}"
-          TITLE="fn-strata ${{ steps.target.outputs.version }} (fpk ${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }})"
+          TAG="${{ steps.target.outputs.tag }}"
+          TITLE="fn-strata ${{ steps.target.outputs.fpk_version }} (Strata ${{ steps.target.outputs.version }})"
           NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
           校验链与构件 SHA-256 见 MANIFEST.txt。
           安装：fnOS 应用中心 → 手动安装 → 选择 fn-strata-*.fpk（第三方未签名包会有提示，属预期）。

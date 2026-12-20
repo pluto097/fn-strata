@@ -73,14 +73,16 @@ docs/update-strata.md    Strata 新版本快速重打包流程
 
 ## 快速构建
 
-构建产物：`build/fn-strata-<版本>-<修订>.fpk`（如 `fn-strata-0.2.35-2.fpk`）。
+构建产物：`build/fn-strata-<版本>.fpk`。**新 Strata 版本默认是纯版本号**（如 `fn-strata-0.2.36.fpk`，
+不带任何后缀）；只有同一 Strata 版本需要重新打包时才带修订后缀（如 `fn-strata-0.2.35-8.fpk`）。
 版本号自动取 Strata 版本。需要：Python ≥3.11、Node ≥24.12、git（均 Windows 可用）。
 
 ### 方式 A：Windows 本机（推荐）
 
 ```powershell
-python tools/fpk-build/build.py                 # 最新正式版
-python tools/fpk-build/build.py --version 0.2.35 --rev 2   # 钉定版本
+python tools/fpk-build/build.py                 # 最新正式版 → build/fn-strata-<版本>.fpk
+python tools/fpk-build/build.py --version 0.2.35   # 钉定版本
+python tools/fpk-build/build.py --rev 1         # 同版本重新打包 → 带 -1 后缀
 python tools/fpk-build/build.py --smoke         # 追加本地冒烟测试（host+shim）
 ```
 
@@ -91,7 +93,7 @@ SHA-256/Ed25519 校验 → `npm ci` + `vite build --base=./` → 组装 → fnpa
 ### 方式 B：GitHub Actions（零本地环境）
 
 推送本仓库到 GitHub 后：`.github/workflows/build-fpk.yml` **每天**检查上游最新正式版，
-有新版就自动构建并发布本仓库的 GitHub Release（tag `fn-strata-<版本>-<rev>`，附
+有新版就自动构建并发布本仓库的 GitHub Release（tag `fn-strata-<fpk版本>`，附
 `fn-strata-*.fpk` + `MANIFEST.txt`；已发布过则跳过）。也可 **Actions → Auto build fpk
 (Strata latest) → Run workflow** 手动触发（可填 Strata 版本 / rev / force）。
 
@@ -136,8 +138,8 @@ appcenter-cli install-fpk build/fn-strata-0.2.35-2.fpk
 
 ```bash
 python tools/fpk-build/build.py
-# → build/fn-strata-<版本>-<rev>.fpk
-appcenter-cli install-fpk build/fn-strata-<版本>-<rev>.fpk   # 升级安装，数据保留
+# → build/fn-strata-<版本>.fpk
+appcenter-cli install-fpk build/fn-strata-<版本>.fpk   # 升级安装，数据保留
 ```
 
 `tools/fpk-build/pins.toml` 的 `[strata] version` 留空 = 跟随最新；要钉定某版本可填上，
@@ -145,7 +147,7 @@ appcenter-cli install-fpk build/fn-strata-<版本>-<rev>.fpk   # 升级安装，
 feed/签名/校验和/图标等 meta 按 Strata 版本分目录缓存，新版本不会命中旧缓存。
 
 **GitHub 自动构建**：`.github/workflows/build-fpk.yml` 每天检查上游最新版，有新版
-自动构建并发布 GitHub Release（`fn-strata-<版本>-<rev>`，含 fpk + MANIFEST.txt）。
+自动构建并发布 GitHub Release（`fn-strata-<fpk版本>`，含 fpk + MANIFEST.txt）。
 
 完整流程与验证清单：[docs/update-strata.md](docs/update-strata.md)。
 

@@ -16,8 +16,12 @@ python tools/fpk-build/build.py --smoke
 **默认就是“跟随最新”**（不需要改任何代码）：`pins.toml` 的 `[strata] version` 留空时，每次运行都会
 重新读取 `https://github.com/Niko1221/Strata/releases/latest/download/latest.json`（失败时回落本地缓存），
 并按 Strata 版本分区缓存 feed / 签名 / SHA256SUMS / update_keys / 图标（`build/cache/meta/v<版本>/`）——
-新版本不会命中旧缓存。`[fpk] rev` 是模板/脚本修订号，fpk 版本 = `<strata版本>-<rev>`；发新版沿用
-当前 rev 即可（如 0.2.36-7），要改就编辑 pins 或传 `--rev`。
+新版本不会命中旧缓存。
+
+**版本号规则**：新 Strata 版本默认就是**纯 Strata 版本号**（如 0.2.36 → `fn-strata-0.2.36.fpk`，无 `-8`/`-1` 后缀）。
+只有同一 Strata 版本需要重新打包（模板/脚本改动）时才用修订后缀 `-<rev>`：`pins.toml` 的
+`[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=8、rev_for=0.2.35 → 0.2.35-8）；上游发新版
+（0.2.36）时自动回到 0。同版本重建：把 `rev` 加 1，或 workflow 手动填 `rev`，或命令行 `--rev N`。
 
 管线自动完成（全平台，Windows 本机即可）：
 
@@ -32,15 +36,16 @@ python tools/fpk-build/build.py --smoke
    → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
    合并模板 → `fnpack build --nosign`。
 
-产物 `build/fn-strata-<版本>-<修订>.fpk`，溯源见 `build/MANIFEST.txt` 与
+产物 `build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`），溯源见 `build/MANIFEST.txt` 与
 `app/fn-strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
 
 ## GitHub Actions 自动构建
 
 `.github/workflows/build-fpk.yml`：
 - `schedule` 每天（cron `0 0 * * *`，UTC=北京时间 08:00）检查上游 `latest.json`；
-- 解析 Strata 版本与 fpk rev（`inputs.rev` 为空则读 `pins.toml` 的 `fpk.rev`）→
-  tag `fn-strata-<version>-<rev>`；本仓库已有该 tag 的 GitHub Release → 跳过；
+- 解析 Strata 版本与 fpk 版本：`inputs.rev` 为空 → 调 `build.effective_rev()`（默认 0 = 纯版本号；
+  pins 的 rev 只对 rev_for 指定版本生效）→ fpk 版本 = `0.2.36` 或 `0.2.36-<rev>`；
+  tag = `fn-strata-<fpk版本>`；本仓库已有该 tag 的 GitHub Release → 跳过；
 - 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →
   upload-artifact → `gh release create`（附 `fn-strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
 - 手动：Actions → **Auto build fpk (Strata latest)** → Run workflow（inputs：`strata_version`、`rev`、`force`）。

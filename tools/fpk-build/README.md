@@ -10,7 +10,9 @@
 # 最新正式版（默认跟踪 latest）
 python tools/fpk-build/build.py
 
-# 指定版本 / 修订号（fpk 版本 = <strata>-<rev>，如 0.2.35-2）
+# 指定 Strata 版本（fpk 版本默认 = Strata 版本，如 0.2.36）
+python tools/fpk-build/build.py --version 0.2.35
+# 同一 Strata 版本重新打包才用修订号（如 0.2.35-2）
 python tools/fpk-build/build.py --version 0.2.35 --rev 2
 
 # 只跑部分阶段
@@ -26,7 +28,7 @@ python tools/fpk-build/build.py --stub-payload
 python tools/fpk-build/verify_release.py --selftest
 ```
 
-产物：`build/fn-strata-<版本>-<修订>.fpk`；溯源清单：`build/MANIFEST.txt` 与
+产物：`build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`）；溯源清单：`build/MANIFEST.txt` 与
 包内 `app/fn-strata/PAYLOAD-VERSION`。
 
 ## 阶段
@@ -83,4 +85,4 @@ v1 采用“官方 AppImage 解包”路线（需 Linux/WSL 解 squashfs）。v2
 ## 版本钉定
 
 `pins.toml` 的 `[strata] version` 留空 = 跟踪最新；填写后固定版本。
-`[fpk] rev` 为同一 Strata 版本的 fpk 修订号（模板/脚本变更时 +1）。
+`[fpk] rev` 为同一 Strata 版本的 fpk 修订号（模板/脚本变更时 +1），只对 `rev_for` 指定的 Strata 版本生效（默认 0 → 纯版本号）。

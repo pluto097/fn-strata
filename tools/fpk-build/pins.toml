@@ -6,10 +6,13 @@
 version = ""
 
 [fpk]
-# Revision appended to the Strata version in the fpk version field:
-# fpk version = <strata version>-<rev> (fnpack requires x.y.z[-r], e.g. 0.2.35-1).
-# Bump after rebuilding the same Strata version with template/script changes.
+# fpk 版本号 = Strata 版本号；只有“同一个 Strata 版本需要重新打包”（模板/脚本改动）
+# 才带修订后缀。rev 只对 rev_for 指定的 Strata 版本生效：
+#   rev_for = "0.2.35", rev = "8"  → 0.2.35-8
+#   上游发新版（如 0.2.36）rev_for 不匹配 → 自动回到纯版本号 0.2.36（无 -8/-1）。
+# 同一 Strata 版本要再打包：把 rev 加 1（或 workflow 手动填 rev / 命令行 --rev N）。
 rev = "8"
+rev_for = "0.2.35"
 
 [fnpack]
 # Official fnOS packing tool (downloaded automatically if not on PATH).
