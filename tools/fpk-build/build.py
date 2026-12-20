@@ -140,6 +140,15 @@ def load_pins() -> dict:
     return {}
 
 
+def version_meta_dir(version: str) -> Path:
+    """Per-Strata-version metadata cache (feed / signature / SHA256SUMS / keys / icon).
+
+    固定路径的 meta 缓存会在 Strata 发新版后被复用（旧的 strata-feed.json、
+    旧 update_keys.json、旧图标），导致"跟随最新"拿到旧版本的数据。
+    """
+    return CACHE_DIR / "meta" / f"v{version}"
+
+
 def resolve_version(pins: dict, args) -> str:
     if args.version:
         return args.version
@@ -147,17 +156,31 @@ def resolve_version(pins: dict, args) -> str:
     if pinned:
         return pinned
     latest_path = CACHE_DIR / "meta" / "latest.json"
-    if not latest_path.exists() or args.force_download:
-        raw = http_get(release_url(None, "latest.json"))
-        latest_path.parent.mkdir(parents=True, exist_ok=True)
-        latest_path.write_bytes(raw)
+    raw: bytes | None = None
+    if not args.no_download:
+        # 每次都刷新 latest.json（很小）：否则第一次构建后缓存的版本会被永远
+        # 复用，"跟随最新"就失效了。网络失败时回落到本地缓存。
+        try:
+            raw = http_get(release_url(None, "latest.json"))
+            latest_path.parent.mkdir(parents=True, exist_ok=True)
+            latest_path.write_bytes(raw)
+            log("latest Strata release: read from GitHub")
+        except BuildError as exc:
+            raw = None
+            if not latest_path.exists():
+                raise BuildError(f"could not read latest.json: {exc}") from exc
+            log(f"WARNING: latest.json refresh failed ({exc}); using cached copy")
+    if raw is None:
+        if not latest_path.exists():
+            raise BuildError("latest.json cache missing (run once without --no-download)")
+        raw = latest_path.read_bytes()
     try:
-        data = json.loads(latest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise BuildError(f"cached latest.json is malformed: {exc}") from exc
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BuildError(f"latest.json is malformed: {exc}") from exc
     version = str(data.get("version", "")).strip()
-    if not version:
-        raise BuildError("could not resolve the latest Strata version from latest.json")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise BuildError(f"latest.json version is not x.y.z: {version!r}")
     return version
 
 
@@ -213,19 +236,23 @@ def stage_fetch(ctx: dict) -> None:
     version = ctx["version"]
     meta = CACHE_DIR / "meta"
     meta.mkdir(parents=True, exist_ok=True)
+    vmeta = version_meta_dir(version)
+    vmeta.mkdir(parents=True, exist_ok=True)
+    ctx["meta_dir"] = vmeta
 
-    # 1) Feed + checksums + feed key (verification chain).
-    feed_path = meta / "strata-feed.json"
+    # 1) Feed + checksums + feed key (verification chain). 按 Strata 版本分目录
+    #    缓存：固定路径会被上一个版本的 strata-feed.json 命中复用。
+    feed_path = vmeta / "strata-feed.json"
     plan = [
         ("strata-feed.json", release_url(version, "strata-feed.json"), feed_path),
         ("strata-feed.json.sig", release_url(version, "strata-feed.json.sig"),
-         meta / "strata-feed.json.sig"),
+         vmeta / "strata-feed.json.sig"),
         ("SHA256SUMS.txt", release_url(version, "SHA256SUMS.txt"),
-         meta / "SHA256SUMS.txt"),
+         vmeta / "SHA256SUMS.txt"),
         ("update_keys.json",
          f"https://raw.githubusercontent.com/Niko1221/Strata/refs/tags/v{version}"
          f"/terminal/strata_control/update_keys.json",
-         meta / "update_keys.json"),
+         vmeta / "update_keys.json"),
     ]
     for name, url, dest in plan:
         if dest.exists() and not ctx["force_download"]:
@@ -275,7 +302,7 @@ def stage_fetch(ctx: dict) -> None:
     ctx["node_path"] = node_path
 
     # 5) 官方应用图标（Tauri icons/icon.png，同一 tag）：fnOS 包图标/入口图标源。
-    icon_path = meta / OFFICIAL_ICON_NAME
+    icon_path = vmeta / OFFICIAL_ICON_NAME
     if not icon_path.exists() or ctx["force_download"]:
         log("download official app icon (app/desktop/src-tauri/icons/icon.png)")
         http_get(f"https://raw.githubusercontent.com/Niko1221/Strata/refs/tags/"
@@ -291,7 +318,7 @@ def stage_fetch(ctx: dict) -> None:
 
 
 def stage_verify(ctx: dict) -> None:
-    meta = CACHE_DIR / "meta"
+    meta = version_meta_dir(ctx["version"])
 
     # Feed signature (same trust chain as the runtime `strata update`).
     if ctx.get("no_feed_verify"):
@@ -328,7 +355,7 @@ def stage_verify(ctx: dict) -> None:
                          f"(expected {ctx['node_digest']})")
     log("  OK (recorded digest)")
 
-    icon = ctx.get("icon_path") or (CACHE_DIR / "meta" / OFFICIAL_ICON_NAME)
+    icon = ctx.get("icon_path") or (meta / OFFICIAL_ICON_NAME)
     if not Path(icon).exists():
         raise BuildError("official app icon missing (run fetch)")
     log(f"official app icon: sha256={vr.sha256_file(Path(icon))[:16]}…")
@@ -377,11 +404,11 @@ def _rewrite_root_absolute_assets(dist: Path) -> int:
     return changed
 
 
-def _install_official_icons() -> None:
+def _install_official_icons(meta: Path) -> None:
     """fnOS 包图标（ICON.PNG 64×64 / ICON_256.PNG 256×256）与桌面入口图标，
     全部来自官方 app/desktop/src-tauri/icons/icon.png（圆角透明底）。"""
     from PIL import Image
-    src = CACHE_DIR / "meta" / OFFICIAL_ICON_NAME
+    src = meta / OFFICIAL_ICON_NAME
     if not src.exists():
         raise BuildError(f"official app icon missing: {src}")
     img = Image.open(src).convert("RGBA")
@@ -584,7 +611,9 @@ def stage_assemble(ctx: dict) -> None:
         shutil.rmtree(FPK_ROOT)
     FPK_ROOT.mkdir(parents=True)
     shutil.copytree(TEMPLATE_DIR, FPK_ROOT, dirs_exist_ok=True)
-    _install_official_icons()
+    if not ctx.get("stub"):
+        _install_official_icons(version_meta_dir(
+            str(info.get("strata_version") or ctx.get("version") or "0.0.0")))
 
     strata_dir = FPK_ROOT / "app" / APPNAME
     strata_dir.mkdir(parents=True, exist_ok=True)
@@ -622,15 +651,15 @@ def stage_assemble(ctx: dict) -> None:
         f"source_commit={info.get('source_commit', 'unknown')}",
         f"control_sha256={info.get('control_sha256', 'unknown')}",
         f"node_sha256={info.get('node_digest', 'unknown')}",
-        f"app_icon_sha256={vr.sha256_file(CACHE_DIR / 'meta' / OFFICIAL_ICON_NAME)}",
+        f"app_icon_sha256={vr.sha256_file(version_meta_dir(strata_version) / OFFICIAL_ICON_NAME)}",
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]
     _write_lf(strata_dir / "PAYLOAD-VERSION", "\n".join(provenance) + "\n")
 
     lines = ["# fn-strata build manifest", ""]
-    for name, path in (("feed", CACHE_DIR / "meta" / "strata-feed.json"),
-                       ("sha256sums", CACHE_DIR / "meta" / "SHA256SUMS.txt"),
+    for name, path in (("feed", version_meta_dir(strata_version) / "strata-feed.json"),
+                       ("sha256sums", version_meta_dir(strata_version) / "SHA256SUMS.txt"),
                        ("control", ctx.get("control_path")),
                        ("node", ctx.get("node_path"))):
         if path and Path(path).exists():

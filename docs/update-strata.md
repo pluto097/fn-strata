@@ -13,6 +13,12 @@ python tools/fpk-build/build.py --version 0.2.40 --rev 1
 python tools/fpk-build/build.py --smoke
 ```
 
+**默认就是“跟随最新”**（不需要改任何代码）：`pins.toml` 的 `[strata] version` 留空时，每次运行都会
+重新读取 `https://github.com/Niko1221/Strata/releases/latest/download/latest.json`（失败时回落本地缓存），
+并按 Strata 版本分区缓存 feed / 签名 / SHA256SUMS / update_keys / 图标（`build/cache/meta/v<版本>/`）——
+新版本不会命中旧缓存。`[fpk] rev` 是模板/脚本修订号，fpk 版本 = `<strata版本>-<rev>`；发新版沿用
+当前 rev 即可（如 0.2.36-7），要改就编辑 pins 或传 `--rev`。
+
 管线自动完成（全平台，Windows 本机即可）：
 
 1. **fetch**：git 稀疏克隆 Strata 源码（tag 钉定，`app/host` + 脚本）；下载
@@ -29,7 +35,19 @@ python tools/fpk-build/build.py --smoke
 产物 `build/fn-strata-<版本>-<修订>.fpk`，溯源见 `build/MANIFEST.txt` 与
 `app/fn-strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
 
-零本地环境时：GitHub Actions（仓库 → Actions → Build fpk → Run workflow）。
+## GitHub Actions 自动构建
+
+`.github/workflows/build-fpk.yml`：
+- `schedule` 每 6 小时（cron `0 */6 * * *`，UTC）检查上游 `latest.json`；
+- 解析 Strata 版本与 fpk rev（`inputs.rev` 为空则读 `pins.toml` 的 `fpk.rev`）→
+  tag `fn-strata-<version>-<rev>`；本仓库已有该 tag 的 GitHub Release → 跳过；
+- 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →
+  upload-artifact → `gh release create`（附 `fn-strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
+- 手动：Actions → **Auto build fpk (Strata latest)** → Run workflow（inputs：`strata_version`、`rev`、`force`）。
+- `force=true`：即使该版本 Release 已存在也重建，并 `gh release upload --clobber` 覆盖资产。
+- 权限：workflow 自带 `permissions: contents: write`（用默认 GITHUB_TOKEN 发 Release）。
+  公开仓库的 schedule 在 60 天无仓库活动后可能被 GitHub 自动停用（到 Actions 页面点一次启用即可）。
+- 依赖：ubuntu-latest + Python 3.12 + Node 24 + `pip install pillow`（图标缩放）。
 
 ## 哪些更新不需要重打包
 

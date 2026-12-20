@@ -1,10 +1,20 @@
-name: Build fpk
+name: Auto build fpk (Strata latest)
 
-# 云端构建 Strata for fnOS 的 .fpk 包（源码模式：官方源码 + 官方 Node/Control 构件）。
-# 用法：仓库页面 → Actions → Build fpk → Run workflow。
-# 可填写 Strata 版本（留空 = 最新正式版）与 fpk 修订号。
+# 云端自动构建 Strata for fnOS 的 .fpk 包（源码模式：官方源码 + 官方 Node/Control 构件）。
+#
+# 触发：
+#   - schedule：每 6 小时检查一次上游 Strata 的最新正式版
+#     （https://github.com/Niko1221/Strata/releases/latest/download/latest.json）；
+#     若本仓库还没有该版本的 GitHub Release（tag: fn-strata-<version>-<rev>）→ 自动构建并发布。
+#   - workflow_dispatch：手动构建。可指定 Strata 版本 / fpk 修订号 / 强制重建。
+#
+# 发布物：本仓库 GitHub Release（tag fn-strata-<strata版本>-<rev>），附 fn-strata-*.fpk 与 MANIFEST.txt
+# （溯源：feed/control/node 的 SHA-256、源码 commit 等）；同时上传 Actions artifact。
+# 需要仓库 Settings → Actions → General 允许 workflow 的权限（本文件已声明 contents: write）。
 
 on:
+  schedule:
+    - cron: "0 */6 * * *"   # every 6 hours (UTC)
   workflow_dispatch:
     inputs:
       strata_version:
@@ -13,10 +23,22 @@ on:
         type: string
         default: ""
       rev:
-        description: "fpk revision (appended as <strata>.<rev>)"
+        description: "fpk revision (empty = pins.toml fpk.rev)"
         required: false
         type: string
-        default: "1"
+        default: ""
+      force:
+        description: "Rebuild even if a release for this fpk version already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fn-strata-auto-build
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,26 +52,89 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python dependencies
+        run: python -m pip install --disable-pip-version-check pillow
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           # UI 构建要求 Node >= 24.12（与 Strata 官方 fetch-node.sh 钉定版本一致）
           node-version: "24"
 
+      - name: Resolve target Strata version and fpk revision
+        id: target
+        run: |
+          if [ -n "${{ inputs.strata_version }}" ]; then
+            V="${{ inputs.strata_version }}"
+          else
+            V=$(curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/latest.json \
+                | python -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          fi
+          REV="${{ inputs.rev }}"
+          if [ -z "$REV" ]; then
+            REV=$(python -c "import tomllib; print(tomllib.load(open('tools/fpk-build/pins.toml','rb'))['fpk']['rev'])")
+          fi
+          echo "Strata version: $V, fpk revision: $REV"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "tag=fn-strata-${V}-${REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this fpk version was already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="fn-strata-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}"
+          if [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run Ed25519 self-test
+        if: steps.check.outputs.skip != 'true'
         run: python tools/fpk-build/verify_release.py --selftest
 
       - name: Build fpk
+        if: steps.check.outputs.skip != 'true'
         run: |
-          ARGS="--rev ${{ inputs.rev }}"
-          if [ -n "${{ inputs.strata_version }}" ]; then
-            ARGS="$ARGS --version ${{ inputs.strata_version }}"
-          fi
-          python tools/fpk-build/build.py $ARGS
+          python tools/fpk-build/build.py \
+            --version "${{ steps.target.outputs.version }}" \
+            --rev "${{ steps.target.outputs.rev }}"
+
+      - name: Smoke test (host + gateway shim)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          python tools/fpk-build/build.py \
+            --version "${{ steps.target.outputs.version }}" \
+            --rev "${{ steps.target.outputs.rev }}" \
+            --stage smoke
 
       - name: Upload fpk artifact
+        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: strata-fpk
-          path: build/*.fpk
+          name: fn-strata-fpk-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}
+          path: |
+            build/*.fpk
+            build/MANIFEST.txt
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FPK=$(ls build/fn-strata-*.fpk | head -n1)
+          TAG="fn-strata-${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }}"
+          TITLE="fn-strata ${{ steps.target.outputs.version }} (fpk ${{ steps.target.outputs.version }}-${{ steps.target.outputs.rev }})"
+          NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
+          校验链与构件 SHA-256 见 MANIFEST.txt。
+          安装：fnOS 应用中心 → 手动安装 → 选择 fn-strata-*.fpk（第三方未签名包会有提示，属预期）。
+          应用本体更新走 fnOS 应用中心（装新 fpk）；Control/引擎更新仍由应用内官方 feed 完成。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FPK" build/MANIFEST.txt --clobber
+          else
+            gh release create "$TAG" "$FPK" build/MANIFEST.txt --title "$TITLE" --notes "$NOTES" --latest
+          fi
