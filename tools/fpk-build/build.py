@@ -60,10 +60,7 @@ USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
 GATEWAY_PREFIX = "/app/fn-strata"
 # 载荷目录 / 产物名沿用新的 appname（fn-strata）：避免与旧的 "strata" 应用冲突。
 APPNAME = "fn-strata"
-# 官方 fnOS JS SDK（用于 openAppSetting 按钮）与官方应用图标。
-WEB_APP_SDK_VERSION = "0.7.0"
-WEB_APP_SDK_SRI = ("sha512-Kdn6g3tQU7oZK1Q6lUWcWuc5rMaRjCb+dkzyfXmhfx0GixheONt30+"
-                   "H+/H1XM6KN/eyZ2U1kJo+HI9CVdhoRSA==")
+# 官方应用图标（Tauri icons/icon.png）：fnOS 包图标 / 桌面入口图标源。
 OFFICIAL_ICON_NAME = "strata-app-icon.png"
 
 
@@ -151,14 +148,6 @@ def resolve_version(pins: dict, args) -> str:
     if not version:
         raise BuildError("could not resolve the latest Strata version from latest.json")
     return version
-
-
-def _sri_matches(path: Path, sri: str) -> bool:
-    """Check a file against an npm-style sha512 SRI string."""
-    import base64
-    got = "sha512-" + base64.b64encode(
-        hashlib.sha512(Path(path).read_bytes()).digest()).decode()
-    return got == sri
 
 
 # --------------------------------------------------------------------------
@@ -274,19 +263,7 @@ def stage_fetch(ctx: dict) -> None:
         log(f"cached: {node_path.relative_to(REPO_ROOT)}")
     ctx["node_path"] = node_path
 
-    # 5) 官方 fnOS JS SDK（@trimjs/web-app）：用于“打开应用设置”按钮。
-    sdk_path = CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz"
-    if not sdk_path.exists() or ctx["force_download"]:
-        log(f"download @trimjs/web-app {WEB_APP_SDK_VERSION} (fnOS JS SDK)")
-        http_get(f"https://registry.npmjs.org/@trimjs/web-app/-/web-app-"
-                 f"{WEB_APP_SDK_VERSION}.tgz", sdk_path)
-    else:
-        log(f"cached: {sdk_path.relative_to(REPO_ROOT)}")
-    if not _sri_matches(sdk_path, WEB_APP_SDK_SRI):
-        raise BuildError("fnOS SDK tarball integrity mismatch (npm sha512)")
-    ctx["sdk_path"] = sdk_path
-
-    # 6) 官方应用图标（Tauri icons/icon.png，同一 tag）：fnOS 包图标/入口图标源。
+    # 5) 官方应用图标（Tauri icons/icon.png，同一 tag）：fnOS 包图标/入口图标源。
     icon_path = meta / OFFICIAL_ICON_NAME
     if not icon_path.exists() or ctx["force_download"]:
         log("download official app icon (app/desktop/src-tauri/icons/icon.png)")
@@ -340,11 +317,6 @@ def stage_verify(ctx: dict) -> None:
                          f"(expected {ctx['node_digest']})")
     log("  OK (recorded digest)")
 
-    sdk = ctx.get("sdk_path") or (CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz")
-    if not Path(sdk).exists() or not _sri_matches(Path(sdk), WEB_APP_SDK_SRI):
-        raise BuildError("fnOS SDK tarball missing or integrity mismatch")
-    log(f"@trimjs/web-app {WEB_APP_SDK_VERSION}: integrity OK (npm sha512)")
-
     icon = ctx.get("icon_path") or (CACHE_DIR / "meta" / OFFICIAL_ICON_NAME)
     if not Path(icon).exists():
         raise BuildError("official app icon missing (run fetch)")
@@ -392,33 +364,6 @@ def _rewrite_root_absolute_assets(dist: Path) -> int:
         raise BuildError("root-absolute asset URLs remain in dist: "
                          + ", ".join(residual[:10]))
     return changed
-
-
-def _vendor_web_app_sdk(dist: Path) -> None:
-    """把官方 fnOS JS SDK（@trimjs/web-app 的 ESM 构建）放进 dist/vendor/。
-
-    ADAPTER 注入的“飞牛应用设置”按钮按需 import() 它，调 openAppSetting()
-    打开 fnOS 的「应用设置」页（用户在这里设置模型目录 / 授权目录）。
-    """
-    import tarfile
-    sdk = CACHE_DIR / f"trimjs-web-app-{WEB_APP_SDK_VERSION}.tgz"
-    if not sdk.exists():
-        raise BuildError(f"fnOS SDK tarball missing: {sdk} (run fetch first)")
-    with tarfile.open(sdk, "r:gz") as tar:
-        try:
-            fh = tar.extractfile("package/dist/index.js")
-        except KeyError:
-            fh = None
-        if fh is None:
-            raise BuildError("fnOS SDK tarball has no package/dist/index.js")
-        data = fh.read()
-    if len(data) < 10_000:
-        raise BuildError("fnOS SDK dist is suspiciously small")
-    out = dist / "vendor" / "trim-web-app.js"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
-    log(f"vendored @trimjs/web-app {WEB_APP_SDK_VERSION} -> "
-        f"dist/vendor/trim-web-app.js ({len(data)} bytes)")
 
 
 def _install_official_icons() -> None:
@@ -507,7 +452,6 @@ def stage_build_ui(ctx: dict) -> None:
     # 不走 fetch 补丁，网关前缀下必 404（图标不显示、按钮排版错乱）→ 相对化。
     nfix = _rewrite_root_absolute_assets(dist)
     log(f"UI assets: root-absolute asset URLs made relative in {nfix} file(s)")
-    _vendor_web_app_sdk(dist)
     log(f"UI built: {dist} (relative asset URLs verified)")
     ctx["dist_dir"] = dist
 
@@ -668,7 +612,6 @@ def stage_assemble(ctx: dict) -> None:
         f"control_sha256={info.get('control_sha256', 'unknown')}",
         f"node_sha256={info.get('node_digest', 'unknown')}",
         f"app_icon_sha256={vr.sha256_file(CACHE_DIR / 'meta' / OFFICIAL_ICON_NAME)}",
-        f"web_app_sdk=@trimjs/web-app@{WEB_APP_SDK_VERSION}",
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]

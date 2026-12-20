@@ -35,7 +35,7 @@ python tools/fpk-build/verify_release.py --selftest
 | --- | --- | --- |
 | fetch | git 稀疏克隆 Strata 源码（tag 钉定）；下载 Control tar.gz、nodejs.org Node、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
 | verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对） | 任意 |
-| build-ui | `npm ci`（lock 未变时跳过）+ `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留；vendor 官方 fnOS JS SDK 到 `dist/vendor/trim-web-app.js` | Node ≥24.12 |
+| build-ui | `npm ci`（lock 未变时跳过）+ `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
 | assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；写版本与溯源 | 任意（图标需 Pillow） |
 | pack | 调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；按“本次新建/改写”认领产物 | 任意（fnpack 有 Windows/Linux/macOS 版） |
 | smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
@@ -50,7 +50,6 @@ python tools/fpk-build/verify_release.py --selftest
 | Control | 官方 release `strata-control-*-linux-x86_64.tar.gz` | SHA-256 vs feed + SHA256SUMS.txt |
 | feed | 官方 release | Ed25519 验签（公钥取自对应 tag 的 `update_keys.json`，与运行时 `strata update` 同一信任链） |
 | 官方应用图标 | Strata 源码 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512 RGBA） | 记录 sha256 到 `PAYLOAD-VERSION`；Pillow LANCZOS 生成 64/256 |
-| fnOS JS SDK | npm `@trimjs/web-app@0.7.0`（`dist/index.js`） | npm sha512 integrity 校验后 vendor |
 
 任何一步失败即中止，不产出包。
 
@@ -64,8 +63,9 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 **v3 (0.2.35-5) 要点**：`appname` 改为 `fn-strata`（payload 目录 `app/fn-strata`、prefix `/app/fn-strata`、
 产物 `fn-strata-<ver>.fpk`）；`cmd/main` 的 `STRATA_APP_VERSION` 取 `PAYLOAD-VERSION` 的所 `strata_version`
 （不能用 fpk 修订号 `0.2.35-N`：Control 的 `app_version_key` 会当预发布 < 正式版 0.2.35 → 恒提示有更新，而 fpk 无 Tauri shell
-更新桥 → 点了没反应）；默认 `STRATA_MODELS_DIR=${data_share}/models`；`wizard/config` + `config_callback`
-提供 fnOS「应用设置」模型目录。详见 `docs/fnos-integration.md` §9。
+更新桥 → 点了没反应）；默认 `STRATA_MODELS_DIR=${data_share}/models`；模型目录在应用内「设置 → 存储 →
+模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK）。
+详见 `docs/fnos-integration.md` §9。
 
 ## 历史说明
 

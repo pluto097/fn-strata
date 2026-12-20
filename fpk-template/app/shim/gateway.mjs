@@ -105,19 +105,6 @@ const ADAPTER =
   `}}catch(e){}}}` +
   `return of.call(this,i,init);};}` +
   `var oe=window.EventSource;if(oe){window.EventSource=function(u,init){return new oe(fixUrl(typeof u==="string"?u:String(u)),init);};}` +
-  // 「飞牛应用设置」按钮：按需 import 官方 fnOS JS SDK（dist/vendor/trim-web-app.js，
-  // @trimjs/web-app）调 openAppSetting() 打开 fnOS 的应用设置页（模型目录 / 授权目录）。
-  `var stBtn=function(){if(document.getElementById("strata-fnos-settings"))return;` +
-  `var b=document.createElement("button");b.id="strata-fnos-settings";b.type="button";b.textContent="飞牛应用设置";` +
-  `b.title="在 fnOS 应用设置中设置模型目录、授权目录";` +
-  `b.style.cssText="position:fixed;right:12px;bottom:12px;z-index:2147483000;padding:6px 12px;border-radius:999px;border:1px solid rgba(127,127,127,.5);background:rgba(22,26,29,.85);color:#eef1f3;font-size:12px;line-height:1.4;cursor:pointer;opacity:.85";` +
-  `b.onmouseenter=function(){b.style.opacity="1";};b.onmouseleave=function(){b.style.opacity=".85";};` +
-  `b.onclick=function(){b.disabled=true;b.textContent="正在打开…";` +
-  `import("./vendor/trim-web-app.js").then(function(m){return new m.TrimApp().openAppSetting();})` +
-  `.then(function(){b.disabled=false;b.textContent="飞牛应用设置";})` +
-  `.catch(function(e){b.disabled=false;b.textContent="飞牛应用设置";alert("无法打开 fnOS 应用设置："+(e&&e.message||e));});};` +
-  `document.body.appendChild(b);};` +
-  `if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",stBtn);else stBtn();` +
   `})();</script>`;
 
 function injectAdapter(html) {

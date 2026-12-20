@@ -81,7 +81,7 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 - 网关入口（`/app/fn-strata`）：仅已登录 NAS 用户可访问（fnOS 网关校验会话），
   并附带 `X-Trim-Userid` 等用户头（Strata v1 未消费这些头，仅透传）。
 - 未接入 fnOS 开放 API（`api-scope`/`TRIM_API_TOKEN`）：v1 不需要文件授权接口，
-  默认模型目录为数据共享卷下的 `models/`（`STRATA_MODELS_DIR`），也可在 fnOS「应用设置 → Strata 模型存储」里改。
+  默认模型目录为数据共享卷下的 `models/`（`STRATA_MODELS_DIR`），也可在应用内「设置 → 存储 → 模型文件夹」里改。
 
 ## 6. 真机验收清单
 
@@ -94,7 +94,7 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 2. 打开桌面入口 → 加载 `http://<NAS>/app/fn-strata` → 官方 UI 出现（已带 NAS 登录态，
    无需再输密码）；硬件检测列出 NVIDIA 卡；引擎建议与驱动匹配
    （cuda13 需驱动 ≥580.65，否则落 cuda12）。
-3. UI 下载引擎（校验通过）→ 模型目录：默认 `/vol1/@appshare/fn-strata/data/models`，可在 fnOS「应用设置 → Strata 模型存储」修改（页面右下角「飞牛应用设置」按钮可直接打开）→ 下载模型包。
+3. UI 下载引擎（校验通过）→ 模型目录：默认 `/vol1/@appshare/fn-strata/data/models`，可在应用内「设置 → 存储 → 模型文件夹」修改 → 下载模型包。
 4. **聊天流式输出正常（SSE 经网关不缓冲——关键验证项，见 §7.3 风险 R-A）**；
    图片上传可用（VISION 开启时）；大引擎文件导入（`/api/engine/from-file`）
    经网关不被截断（风险 R-D；受限时改用端口页操作）。
@@ -168,18 +168,18 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   mv /vol1/@appshare/strata/data/* /vol1/@appshare/fn-strata/data/        # 引擎组件 / 工作区 / 模型
   chown -R fn-strata:fn-strata /vol1/@apphome/fn-strata /vol1/@appshare/fn-strata/data
   ```
-  或在新应用里重新下载模型。旧的 state.json 里记录的模型目录如已不存在，在 UI/应用设置里重新指定即可。
+  或在新应用里重新下载模型。旧的 state.json 里记录的模型目录如已不存在，在应用内设置里重新指定即可。
 
-### 9.2 模型存储目录：fnOS「应用设置」
+### 9.2 模型存储目录（应用内设置）
 
 - 默认 `${data_share}/models` → `/vol1/@appshare/fn-strata/data/models`（`cmd/main setup_env` 的 `STRATA_MODELS_DIR` 默认值；`strata.env` 可覆盖）。host 的 `defaultModelDirectory()` 读取它（state 无 modelsDir 时）。
-- 新增 `wizard/config`（fnOS 原生「应用设置」页）：字段 `wizard_models_dir`（绝对路径，留空=不改）。
-  - `cmd/config_callback`：校验（绝对、存在、strata 用户可写）→ 幂等写入 `${TRIM_PKGETC}/strata.env` 的 `STRATA_MODELS_DIR` → 重启 →
-    `POST http://127.0.0.1:8791/api/storage/models-directory` `{"directory":"…","unload":true}`（loopback、无 Origin，curl 不带 token 也过 request-guard）。
-    host 自己的 `validateModelsDirectory + changeModelsDirectory` 会保存 `state.modelsDir`——它优先于 env，所以必须走此接口才真正生效。
-  - **不移动已有模型文件**：请把旧模型移到新目录，或选空目录后重新下载。失败会写 `config.log` 并在 `TRIM_TEMP_LOGFILE` 给出提示。
-  - 数据卷之外的目录需先在 fnOS「应用设置 → 授权目录」授予 ACL，否则 host 会拒绝（"folder is unavailable or not writable"）。
-- 页面右下角注入「飞牛应用设置」按钮（shim 的 ADAPTER 脚本）：点击动态 `import('./vendor/trim-web-app.js')`（官方 `@trimjs/web-app@0.7.0`，manifest 已声明 `micro_app=true`）→ `new TrimApp().openAppSetting()` 打开 fnOS 应用设置页。
+- 修改：在 **Strata 应用内「设置 → 存储 → 模型文件夹」**里改 —— host 自带 `/api/storage/models-directory`
+  （`validateModelsDirectory + changeModelsDirectory` 保存 `state.modelsDir`，持久且优先于 env）。
+  浏览器环境没有系统文件夹选择器时，UI 会弹输入绝对路径的对话框。
+  - 目录需存在且应用用户（`fn-strata`）可写；数据卷之外的目录请先在 fnOS「应用设置 → 授权目录」授予 ACL。
+  - **不移动已有模型文件**：请把旧模型移到新目录，或选空目录后重新下载。
+- v3 曾加过 fnOS `wizard/config` 的「模型存储目录」字段与右下角「飞牛应用设置」按钮（@trimjs/web-app SDK、
+  `micro_app=true`）——v4 已全部移除，改回应用内设置。
 
 ### 9.3 「有可用更新」提示点过没反应
 

@@ -25,15 +25,6 @@ Strata 官方仓库/Releases 与 nodejs.org 获取源码与构件，逐一校验
   使用官方 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，原样来源，仅缩放生成
   64/256 尺寸）；使用时请遵守上游素材的使用条款。
 
-## @trimjs/web-app（飞牛官方 fnOS JS SDK）
-
-- 来源：npm <https://www.npmjs.com/package/@trimjs/web-app>，版本 0.7.0
-  （`dist/index.js`，vendor 到 `dist/vendor/trim-web-app.js`），构建时校验 npm sha512
-  integrity。
-- 用途：页面右下角「飞牛应用设置」按钮调用 `TrimApp.openAppSetting()` 打开 fnOS 应用
-  设置页（模型目录 / 授权目录）。官方发布，仅随 fpk 分发其 ESM 构建；其许可/条款以
-  飞牛官方发布为准（该包未随 tarball 附带 LICENSE 文件）。
-
 ## Node.js
 
 - 随包 Node.js 运行时取自 nodejs.org 官方构建（linux-x64），版本与 SHA-256

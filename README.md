@@ -23,8 +23,9 @@
   断点续传 + 完整性校验，全部走官方更新链（feed 签名校验）。
 - **fnOS 生命周期**：安装 / 启动 / 停止 / 状态 / 升级 / 卸载（卸载时可选
   保留或删除模型数据）。
-- **模型目录 / 应用设置**：fnOS「应用设置」里有「模型存储目录」字段；页面右下角
-  「飞牛应用设置」按钮可直接打开 fnOS 应用设置页（模型目录 / 授权目录）。
+- **模型目录**：在应用内「设置 → 存储 → 模型文件夹」修改（默认
+  `/vol1/@appshare/fn-strata/data/models`）；数据卷之外的目录先在 fnOS 应用设置
+  →「授权目录」里授权 ACL。
 - **官方图标**：应用图标 / 桌面入口图标来自官方 Strata 图标（圆角透明底，64/256）。
 - 应用标识 `fn-strata`：目录 `/vol1/@appcenter/fn-strata`、`/vol1/@apphome/fn-strata`、
   `/vol1/@appdata/fn-strata`、数据共享卷 `/vol1/@appshare/fn-strata/data`。
@@ -108,8 +109,8 @@ appcenter-cli install-fpk build/fn-strata-0.2.35-2.fpk
    （已带 NAS 登录态）。
 2. 按 UI 提示下载引擎（约 0.5–0.7 GB，按显卡自动选择，可断点续传）。
 3. 模型目录：默认 `/vol1/@appshare/fn-strata/data/models`（数据共享卷；模型数十 GB，
-   勿放系统分区）。要改：点页面右下角「飞牛应用设置」→「模型存储目录」填绝对路径
-   （数据卷之外的目录先在「授权目录」里授权）→ 保存后应用自动重启并切换（不搬运已有模型）。
+   勿放系统分区）。在应用内「设置 → 存储 → 模型文件夹」可修改（填绝对路径；不搬运
+   已有模型；数据卷之外的目录先在 fnOS 应用设置→授权目录 授权）。
 4. 下载模型包 → 开始聊天；流式输出、图片上传均可用。
 5. 需要让其他设备/编码工具接入时：在 UI 中启用 `/v1` 的 API Key，
    Base URL 填 `http://<NAS IP>:8791/v1`（网关强制登录态，命令行工具走端口）。
@@ -123,7 +124,7 @@ appcenter-cli install-fpk build/fn-strata-0.2.35-2.fpk
 | --- | --- | --- |
 | 设置、聊天记录 | `/vol1/@apphome/fn-strata/.strata`（`TRIM_PKGHOME`） | 升级/重启保留 |
 | 引擎组件、工作区 | `/vol1/@appshare/fn-strata/data/`（`TRIM_DATA_SHARE_PATHS`） | `strata-data/`、`workspace/` |
-| 模型（默认） | `/vol1/@appshare/fn-strata/data/models` | 可在 fnOS「应用设置 → Strata 模型存储」修改（`STRATA_MODELS_DIR`） |
+| 模型（默认） | `/vol1/@appshare/fn-strata/data/models` | 应用内「设置 → 存储 → 模型文件夹」可改（`STRATA_MODELS_DIR` 为默认值） |
 | 日志、PID、临时 | `/vol1/@appdata/fn-strata`（`TRIM_PKGVAR`）、`TRIM_PKGTMP` | 卸载可选清理 |
 
 ## 更新 Strata

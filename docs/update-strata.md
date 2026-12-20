@@ -21,8 +21,7 @@ python tools/fpk-build/build.py --smoke
 2. **verify**：feed Ed25519 验签；Control SHA-256（与 SHA256SUMS.txt 交叉核对）；
    Node 归档 SHA-256（与 fetch-node.sh 记录值比对）。
 3. **build-ui**：`npm ci`（lock 未变时跳过）+ `vite build --base=./`，断言
-   dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`，
-   vendor 官方 fnOS SDK（`@trimjs/web-app`）到 `dist/vendor/`。
+   dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`。
 4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
    → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
    合并模板 → `fnpack build --nosign`。
