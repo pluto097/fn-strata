@@ -44,7 +44,7 @@ if [ -n "$MODELS_DIR" ]; then
     *$'\n'*|*$'\r'*) fail "模型存储目录不能包含换行符" ;;
   esac
   [ -d "$MODELS_DIR" ] || fail "模型存储目录不存在：${MODELS_DIR}（请先创建该目录，或在 应用设置→授权目录 中授权）"
-  if id "$TRIM_USERNAME" > /dev/null 2>&1 && command -v runuser > /dev/null 2>&1; then
+  if [ "$(id -u)" = "0" ] && id "$TRIM_USERNAME" > /dev/null 2>&1 && command -v runuser > /dev/null 2>&1; then
     runuser -u "$TRIM_USERNAME" -- test -w "$MODELS_DIR" 2> /dev/null \
       || fail "模型存储目录对应用用户 ${TRIM_USERNAME} 不可写：${MODELS_DIR}（请在 应用设置→授权目录 中授权该目录）"
   else
