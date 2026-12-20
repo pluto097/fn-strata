@@ -3,7 +3,7 @@ name: Auto build fpk (Strata latest)
 # 云端自动构建 Strata for fnOS 的 .fpk 包（源码模式：官方源码 + 官方 Node/Control 构件）。
 #
 # 触发：
-#   - schedule：每 6 小时检查一次上游 Strata 的最新正式版
+#   - schedule：每天 00:00 UTC（北京时间 08:00）检查一次上游 Strata 的最新正式版
 #     （https://github.com/Niko1221/Strata/releases/latest/download/latest.json）；
 #     若本仓库还没有该版本的 GitHub Release（tag: fn-strata-<version>-<rev>）→ 自动构建并发布。
 #   - workflow_dispatch：手动构建。可指定 Strata 版本 / fpk 修订号 / 强制重建。
@@ -14,7 +14,7 @@ name: Auto build fpk (Strata latest)
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # every 6 hours (UTC)
+    - cron: "0 0 * * *"   # daily at 00:00 UTC (08:00 Asia/Shanghai)
   workflow_dispatch:
     inputs:
       strata_version:

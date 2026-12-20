@@ -38,7 +38,7 @@ python tools/fpk-build/build.py --smoke
 ## GitHub Actions 自动构建
 
 `.github/workflows/build-fpk.yml`：
-- `schedule` 每 6 小时（cron `0 */6 * * *`，UTC）检查上游 `latest.json`；
+- `schedule` 每天（cron `0 0 * * *`，UTC=北京时间 08:00）检查上游 `latest.json`；
 - 解析 Strata 版本与 fpk rev（`inputs.rev` 为空则读 `pins.toml` 的 `fpk.rev`）→
   tag `fn-strata-<version>-<rev>`；本仓库已有该 tag 的 GitHub Release → 跳过；
 - 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →

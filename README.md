@@ -68,7 +68,7 @@ fpk-template/            fpk 项目模板（manifest、权限、资源、网关�
 tools/fpk-build/         构建管线：build.py 一键 拉源码→下载构件→校验→构建 UI→组装→fnpack
 docs/fnos-integration.md fnOS 集成决策、网关适配器说明、真机验收清单、风险与修复指引
 docs/update-strata.md    Strata 新版本快速重打包流程
-.github/workflows/       GitHub Actions 自动构建（每 6h 检查上游新版 → 构建 → GitHub Release）
+.github/workflows/       GitHub Actions 自动构建（每天检查上游新版 → 构建 → GitHub Release）
 ```
 
 ## 快速构建
@@ -90,7 +90,7 @@ SHA-256/Ed25519 校验 → `npm ci` + `vite build --base=./` → 组装 → fnpa
 
 ### 方式 B：GitHub Actions（零本地环境）
 
-推送本仓库到 GitHub 后：`.github/workflows/build-fpk.yml` **每 6 小时**检查上游最新正式版，
+推送本仓库到 GitHub 后：`.github/workflows/build-fpk.yml` **每天**检查上游最新正式版，
 有新版就自动构建并发布本仓库的 GitHub Release（tag `fn-strata-<版本>-<rev>`，附
 `fn-strata-*.fpk` + `MANIFEST.txt`；已发布过则跳过）。也可 **Actions → Auto build fpk
 (Strata latest) → Run workflow** 手动触发（可填 Strata 版本 / rev / force）。
@@ -144,7 +144,7 @@ appcenter-cli install-fpk build/fn-strata-<版本>-<rev>.fpk   # 升级安装，
 或 `python tools/fpk-build/build.py --version 0.2.40`。每次运行都会刷新 latest.json，
 feed/签名/校验和/图标等 meta 按 Strata 版本分目录缓存，新版本不会命中旧缓存。
 
-**GitHub 自动构建**：`.github/workflows/build-fpk.yml` 每 6 小时检查上游最新版，有新版
+**GitHub 自动构建**：`.github/workflows/build-fpk.yml` 每天检查上游最新版，有新版
 自动构建并发布 GitHub Release（`fn-strata-<版本>-<rev>`，含 fpk + MANIFEST.txt）。
 
 完整流程与验证清单：[docs/update-strata.md](docs/update-strata.md)。
