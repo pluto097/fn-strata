@@ -160,6 +160,14 @@ appcenter-cli install-fpk build/fn-strata-0.2.40-1.fpk  # 升级安装，数据�
 - **「有可用更新」点了没反应**：v3 已修复（`STRATA_APP_VERSION` 改为官方版本号 0.2.35，
   Control 不再误判预发布）。**应用本体更新走 fnOS 应用中心**（安装新 fpk）；应用内
   更新按钮只用于官方 Control/引擎更新。
+- **首启「无法读取下载列表」/ 检查更新失败，报 `'0.2.35\r' is not a version number…`**：
+  根因是 Windows 上写的 `PAYLOAD-VERSION` 带了 CRLF，`STRATA_APP_VERSION` 末尾混入 `\r`。
+  v5（0.2.35-7）已修（LF 写入 + 解析时 strip），装新包即可。
+- **已有模型文件怎么用 / 为什么加载还会下载**：把文件放进默认模型目录
+  `/vol1/@appshare/fn-strata/data/models`（fn-strata 数据共享卷）即可，不用改设置；
+  或在 Models →「Use model files I have」先 Check，看 **Missing** 列表——只下载缺失文件
+  （Qwen4 prepared 件/视觉 reader/draft 拖片等可选件按需）。详见
+  [docs/fnos-integration.md](docs/fnos-integration.md) §11。
 
 ## 开源与许可
 

@@ -198,3 +198,33 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 
 - 来源：官方 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512×512 RGBA 圆角透明底；sha256 3b26050b…）。
 - Pillow LANCZOS 生成 `ICON.PNG`（64×64，规范要求；旧模板是 512）、`ICON_256.PNG`（256×256）、`app/ui/images/icon_64.png`、`icon_256.png`。
+
+## 10. v5 (0.2.35-7) 修复：`STRATA_APP_VERSION` 末尾的 `\r`
+
+- **根因**：Windows 上 `build.py` 用 `Path.write_text` 写 `PAYLOAD-VERSION` 得到 CRLF
+  （`strata_version=0.2.35\r\n`）；`cmd/main` 的 `sed | head -n 1` 留下 `\r` →
+  `STRATA_APP_VERSION="0.2.35\r"` → Control 的 `app_version_key()` 抛 FeedError
+  （`'0.2.35\r' is not a version number (expected like 0.1.46 or 0.1.46.1)`）→
+  `strata update --check` 恒 exit 5 → 首启「下载引擎」读不到下载列表、设置里「检查更新」失败。
+- **修复**：`build.py` 新增 `_write_lf`，`PAYLOAD-VERSION` / `manifest` / `MANIFEST.txt`
+  一律 LF 写入，并断言包内 `PAYLOAD-VERSION` 无 CR；`cmd/main` 解析 `strata_version` 后
+  `tr -d '\r'` 并校验纯 `x.y.z`（不合法则回落 `TRIM_APPVER`）；`strata.env` 的
+  `STRATA_MODELS_DIR` 等路径变量也去尾部 `\r`（Windows 编辑器可能写出 CRLF）。
+- **效果**：`update --check` 恢复 → 引擎下载列表可读、可下载；Settings「检查更新」正常；
+  `qwen4_family.app_too_old()` 也不再误判旧 app。
+
+## 11. 使用已有模型文件（少下载）
+
+- **最省事**：默认模型目录 `/vol1/@appshare/fn-strata/data/models` 就是 fnOS 文件管理里可见的
+  fn-strata 数据共享卷 —— 把模型文件放进去即可，不需要改任何设置。
+- **改目录**：应用内「设置 → 存储 → 模型文件夹」填绝对路径；数据卷外目录先在 fnOS
+  「应用设置 → 授权目录」授权 ACL。`strata.env` 的 `STRATA_MODELS_DIR` 可作为默认值
+  （`state.modelsDir` 为空时生效）。
+- **Models →「Use model files I have」**：输入文件夹/文件路径 → **Check**（`strata scan`，只读）：
+  - 列出识别到的文件与验证状态；**Missing** 列出缺少的文件（名字/大小/落点）——只有这些缺失
+    文件才需要按「Download the missing …」下载；文件齐全时才会出现 `Start`（原地使用，不复制、不改名）；
+  - 自定义量化/自制版本用「Use as my own build…」；
+  - Qwen4 的 prepared 件（tiers）、视觉 reader（mmproj）、draft 拖片等属于上游的可选/准备件，
+    加载时可能仍从云端下载——不想下就在 Models 页把 Drafting/图片等关掉，或选不含它们的加载方式。
+- **仍出现「加载即从云端下载」且不明原因**：记下下载列表里的**文件名/大小**与当时的操作路径
+  （Use model files → Start？普通 Load？），据此判断是 Missing 必需件还是可选件。

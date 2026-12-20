@@ -67,6 +67,12 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK）。
 详见 `docs/fnos-integration.md` §9。
 
+**v5 (0.2.35-7) 要点**：`PAYLOAD-VERSION` / `manifest` / `MANIFEST.txt` 改用 `_write_lf`
+按字节写 LF（Windows 的 `write_text` 会变 CRLF）；`_verify_fpk` 与 smoke 都断言
+`PAYLOAD-VERSION` 无 `\r`；`cmd/main` 解析 `strata_version` 时 `tr -d '\r'` 并校验
+`x.y.z`。曾因 `STRATA_APP_VERSION="0.2.35\r"` 让 Control 的 `app_version_key()` 抛
+FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检查更新失败。
+
 ## 历史说明
 
 v1 采用“官方 AppImage 解包”路线（需 Linux/WSL 解 squashfs）。v2 改为源码

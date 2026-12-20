@@ -72,6 +72,17 @@ def log(msg: str) -> None:
     print(f"[build] {msg}", flush=True)
 
 
+def _write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 text with LF endings regardless of the host OS.
+
+    Path.write_text on Windows turns "\\n" into "\\r\\n". A CR that leaked into
+    PAYLOAD-VERSION made cmd/main export STRATA_APP_VERSION="0.2.35\\r", which
+    Control rejected ("is not a version number") -> engine download list and
+    the update check failed. Write these files byte-for-byte as LF.
+    """
+    path.write_bytes(text.encode("utf-8"))
+
+
 # --------------------------------------------------------------------------
 # HTTP helpers
 # --------------------------------------------------------------------------
@@ -598,9 +609,9 @@ def stage_assemble(ctx: dict) -> None:
             log(f"WARNING: non-standard Strata version {strata_version!r}; "
                 f"fpk revision {rev} not encoded (fnpack version rules)")
     manifest_path = FPK_ROOT / "manifest"
-    text = manifest_path.read_text(encoding="utf-8")
+    text = manifest_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     text = re.sub(r"(?m)^version=.*$", f"version={fpk_version}", text, count=1)
-    manifest_path.write_text(text, encoding="utf-8")
+    _write_lf(manifest_path, text)
     ctx["fpk_version"] = fpk_version
     log(f"manifest version = {fpk_version}")
 
@@ -615,8 +626,7 @@ def stage_assemble(ctx: dict) -> None:
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]
-    (strata_dir / "PAYLOAD-VERSION").write_text("\n".join(provenance) + "\n",
-                                                encoding="utf-8")
+    _write_lf(strata_dir / "PAYLOAD-VERSION", "\n".join(provenance) + "\n")
 
     lines = ["# fn-strata build manifest", ""]
     for name, path in (("feed", CACHE_DIR / "meta" / "strata-feed.json"),
@@ -626,7 +636,7 @@ def stage_assemble(ctx: dict) -> None:
         if path and Path(path).exists():
             lines.append(f"{name}\t{Path(path).name}\tsha256={vr.sha256_file(path)}")
     lines += [""] + provenance
-    (BUILD_DIR / "MANIFEST.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_lf(BUILD_DIR / "MANIFEST.txt", "\n".join(lines) + "\n")
     log(f"assembled -> {FPK_ROOT.relative_to(REPO_ROOT)}")
 
 
@@ -809,6 +819,7 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
 def _verify_fpk(fpk_path: Path) -> None:
     """打包后完整性自检：防止“空文件包”一类回归（曾致 fnOS 报
     “不是有效的 fpk 安装包”）。"""
+    import re as _re
     import tarfile
     with tarfile.open(fpk_path, "r:gz") as t:
         members = {m.name: m for m in t.getmembers()}
@@ -840,6 +851,16 @@ def _verify_fpk(fpk_path: Path) -> None:
                 raise BuildError(f"fpk integrity: node binary too small ({node.size})")
             if node.mode & 0o111 == 0:
                 raise BuildError("fpk integrity: node binary is not executable")
+            # PAYLOAD-VERSION 必须 LF（CR 会传染 STRATA_APP_VERSION → Control
+            # 报 "'0.2.35\r' is not a version number"，下载列表/检查更新全废）。
+            pv = inner.extractfile(imembers[f"{APPNAME}/PAYLOAD-VERSION"]).read()
+            if b"\r" in pv:
+                raise BuildError("fpk integrity: PAYLOAD-VERSION contains CR "
+                                 "(CRLF) — cmd/main would export "
+                                 "STRATA_APP_VERSION with a trailing \\r")
+            if not _re.search(rb"(?m)^strata_version=\d+\.\d+\.\d+$", pv):
+                raise BuildError("fpk integrity: PAYLOAD-VERSION strata_version "
+                                 "missing or invalid")
     # 抽查真实内容：manifest 可解析 + checksum 与 app.tgz 一致（fnOS 安装校验）
     import hashlib
     import re as _re
@@ -968,6 +989,20 @@ def stage_smoke(ctx: dict) -> None:
     shim = FPK_ROOT / "app" / "shim" / "gateway.mjs"
     if not (host_root / "server" / "index.mjs").exists() or not shim.exists():
         raise BuildError("smoke needs the assembled fpk-root (run after assemble)")
+
+    # PAYLOAD-VERSION 必须 LF，否则 cmd/main 的 STRATA_APP_VERSION 带 \r，
+    # Control 会把 "0.2.35\r" 判成非法版本（update --check 全挂）。
+    pv_path = host_root.parent / "PAYLOAD-VERSION"
+    if not pv_path.exists():
+        raise BuildError("smoke: PAYLOAD-VERSION missing")
+    pv = pv_path.read_bytes()
+    if b"\r" in pv:
+        raise BuildError("smoke: PAYLOAD-VERSION has CR (CRLF) — cmd/main would "
+                         "export STRATA_APP_VERSION with a trailing \\r")
+    m = re.search(rb"(?m)^strata_version=([0-9]+\.[0-9]+\.[0-9]+)$", pv)
+    if not m:
+        raise BuildError("smoke: PAYLOAD-VERSION strata_version missing/invalid")
+    log(f"  PAYLOAD-VERSION clean: strata_version={m.group(1).decode()} (LF)")
 
     smoke_home = CACHE_DIR / "smoke-home"
     if smoke_home.exists():

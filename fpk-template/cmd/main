@@ -96,7 +96,13 @@ setup_env() {
   # shell 的 Tauri 更新桥（appUpdater=null），点了也装不了 app → 提示永不消失。
   local payload_ver=""
   if [ -f "${STRATA_DIR}/PAYLOAD-VERSION" ]; then
-    payload_ver="$(sed -n 's/^strata_version=//p' "${STRATA_DIR}/PAYLOAD-VERSION" | head -n 1)"
+    # 去 \r：Windows 上写的 PAYLOAD-VERSION 曾是 CRLF，sed 会留下 "0.2.35\r"，
+    # Control 的 app_version_key() 抛 FeedError → update --check 永远 exit 5
+    # （引擎下载列表读不出、检查更新失败）。
+    payload_ver="$(sed -n 's/^strata_version=//p' "${STRATA_DIR}/PAYLOAD-VERSION" | head -n 1 | tr -d '\r')"
+  fi
+  if ! printf '%s' "$payload_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    payload_ver=""
   fi
   export STRATA_APP_VERSION="${payload_ver:-${TRIM_APPVER:-dev}}"
   export STRATA_PACKAGED="1"
@@ -120,6 +126,15 @@ setup_env() {
     . "$ENV_FILE"
     set +a
   fi
+
+  # 在 Windows 编辑器里改 strata.env 容易留下 CRLF：去掉路径类变量尾部的 \r
+  local _v _val
+  for _v in STRATA_MODELS_DIR STRATA_WORKSPACE STRATA_ALLOWED_HOSTS; do
+    _val="${!_v:-}"
+    case "$_val" in
+      *$'\r') export "$_v=${_val%$'\r'}" ;;
+    esac
+  done
 
   NODE_BIN="${STRATA_DIR}/node/node"
   [ -x "$NODE_BIN" ] || NODE_BIN="${STRATA_DIR}/node/bin/node"

@@ -9,7 +9,7 @@ version = ""
 # Revision appended to the Strata version in the fpk version field:
 # fpk version = <strata version>-<rev> (fnpack requires x.y.z[-r], e.g. 0.2.35-1).
 # Bump after rebuilding the same Strata version with template/script changes.
-rev = "6"
+rev = "7"
 
 [fnpack]
 # Official fnOS packing tool (downloaded automatically if not on PATH).
