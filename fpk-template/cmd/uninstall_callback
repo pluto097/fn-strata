@@ -1,0 +1,40 @@
+#!/bin/bash
+# Strata for fnOS — uninstall_callback
+# 卸载清理后执行：按 wizard/uninstall 的选择（wizard_keep_data 环境变量）
+# 决定保留或删除应用数据。模型文件可能数十 GB，删除不可恢复，默认保留。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR:-/tmp}/strata-uninstall.log"
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE" 2> /dev/null || true; }
+
+KEEP="${wizard_keep_data:-keep}"
+log "uninstall_callback: wizard_keep_data=${KEEP}"
+
+if [ "$KEEP" = "delete" ]; then
+  # 应用用户主目录（设置、聊天记录等）
+  if [ -n "${TRIM_PKGHOME:-}" ] && [ -d "${TRIM_PKGHOME}" ]; then
+    rm -rf "${TRIM_PKGHOME:?}/".strata "${TRIM_PKGHOME:?}/.local" "${TRIM_PKGHOME:?}/.cache" 2> /dev/null || true
+    log "cleaned home data under ${TRIM_PKGHOME}"
+  fi
+  # 运行时数据（状态、日志）
+  if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}" ]; then
+    rm -rf "${TRIM_PKGVAR:?}"/* 2> /dev/null || true
+    log "cleaned runtime data under ${TRIM_PKGVAR}"
+  fi
+  # 数据共享卷（引擎组件、模型、工作区）
+  if [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then
+    OLDIFS="$IFS"
+    IFS=':'
+    for p in $TRIM_DATA_SHARE_PATHS; do
+      if [ -n "$p" ] && [ -d "$p" ]; then
+        rm -rf "${p:?}"/* 2> /dev/null || true
+        log "cleaned data share ${p}"
+      fi
+    done
+    IFS="$OLDIFS"
+  fi
+else
+  log "user chose to keep data; leaving ${TRIM_PKGHOME:-}, ${TRIM_PKGVAR:-} and data shares untouched"
+fi
+
+exit 0

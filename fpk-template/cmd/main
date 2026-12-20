@@ -1,0 +1,181 @@
+#!/bin/bash
+# Strata for fnOS — 运行控制：start | stop | status
+#
+# 启动随包的 Strata App Host（官方构件，无头模式）：
+#   node ${TRIM_APPDEST}/strata/host/server/index.mjs --dist ${TRIM_APPDEST}/strata/host/dist
+# 数据目录全部通过 TRIM_* 与 XDG/STRATA_* 环境变量定位，不硬编码路径。
+set -u
+
+APP_NAME="strata"
+LOG_FILE="${TRIM_PKGVAR}/host.log"
+PID_FILE="${TRIM_PKGVAR}/host.pid"
+ENV_FILE="${TRIM_PKGETC}/strata.env"
+# 注意：fpk 中 app/ 目录的内容安装后直接解包到 target 根目录（TRIM_APPDEST），
+# 因此载荷路径是 ${TRIM_APPDEST}/strata/...（不带 app/ 前缀）。
+STRATA_DIR="${TRIM_APPDEST}/strata"
+HOST_ENTRY="${STRATA_DIR}/host/server/index.mjs"
+DIST_DIR="${STRATA_DIR}/host/dist"
+READY_TIMEOUT=90
+STOP_TIMEOUT=120
+
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+
+pid_of() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(head -n 1 "$PID_FILE" 2> /dev/null | tr -d '[:space:]')"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2> /dev/null || return 1
+  echo "$pid"
+}
+
+probe_ready() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${STRATA_PORT:-8791}/" 2> /dev/null)"
+  [ "$code" = "200" ]
+}
+
+fail_start() {
+  local msg="$1"
+  log_msg "START FAILED: ${msg}"
+  # 用户可见错误：简短、可执行（fnOS 规范）
+  {
+    echo "Strata 启动失败：${msg}"
+    echo "详细日志：${LOG_FILE}（最近内容如下）"
+    tail -n 15 "$LOG_FILE" 2> /dev/null
+  } > "$TRIM_TEMP_LOGFILE"
+  rm -f "$PID_FILE"
+  exit 1
+}
+
+setup_env() {
+  # --- 数据位置：状态/缓存走应用卷，大文件走数据共享卷 ---
+  local data_share="${TRIM_DATA_SHARE_PATHS%%:*}"
+  if [ -z "$data_share" ] || [ ! -d "$data_share" ]; then
+    data_share="${TRIM_PKGVAR}"
+  fi
+
+  export HOME="${TRIM_PKGHOME}"
+  export XDG_STATE_HOME="${TRIM_PKGVAR}/state"
+  export XDG_CACHE_HOME="${TRIM_PKGTMP}/cache"
+  export XDG_DATA_HOME="${data_share}/strata-data"
+  export STRATA_WORKSPACE="${data_share}/workspace"
+  mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$STRATA_WORKSPACE" \
+    || return 1
+
+  # --- 随包 Node（官方钉定版本）与 App Host 行为开关 ---
+  export PATH="${STRATA_DIR}/node:${STRATA_DIR}/node/bin:${PATH}"
+  export STRATA_PORT="${TRIM_SERVICE_PORT:-8791}"
+  export STRATA_BIND="0.0.0.0"
+  export STRATA_APP_VERSION="${TRIM_APPVER:-dev}"
+  export STRATA_PACKAGED="1"
+  export STRATA_CONTROL_DIR="${STRATA_DIR}/control"
+  [ -n "${TRIM_API_TOKEN:-}" ] && export TRIM_API_TOKEN
+
+  # 用户覆盖项（存在则加载，同名覆盖上方默认值）
+  if [ -f "$ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+  fi
+
+  NODE_BIN="${STRATA_DIR}/node/node"
+  [ -x "$NODE_BIN" ] || NODE_BIN="${STRATA_DIR}/node/bin/node"
+  return 0
+}
+
+start_app() {
+  if pid_of > /dev/null; then
+    log_msg "already running"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+
+  setup_env || fail_start "无法创建数据目录（检查存储空间与权限）"
+
+  [ -f "$HOST_ENTRY" ] || fail_start "缺少 App Host（${HOST_ENTRY}），应用包不完整，请重新构建 fpk"
+  [ -d "$DIST_DIR" ] || fail_start "缺少官方 Web UI（${DIST_DIR}），应用包不完整，请重新构建 fpk"
+  [ -x "$NODE_BIN" ] || fail_start "缺少随包 Node 运行时（${STRATA_DIR}/node），应用包不完整"
+  command -v curl > /dev/null 2>&1 || fail_start "系统缺少 curl，无法进行启动就绪探测"
+
+  log_msg "starting strata host (port=${STRATA_PORT} home=${HOME} data=${XDG_DATA_HOME})"
+  nohup "$NODE_BIN" "$HOST_ENTRY" --dist "$DIST_DIR" >> "$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+
+  local i code
+  for i in $(seq 1 "$READY_TIMEOUT"); do
+    sleep 1
+    if ! pid_of > /dev/null; then
+      fail_start "App Host 进程在启动期间退出（常见原因：端口被占用、数据目录权限、缺少依赖）"
+    fi
+    if probe_ready; then
+      log_msg "started ok (pid=$(pid_of), port=${STRATA_PORT})"
+      return 0
+    fi
+  done
+  fail_start "App Host 在 ${READY_TIMEOUT}s 内未就绪（端口 ${STRATA_PORT}），请查看日志"
+}
+
+stop_app() {
+  local pid
+  if ! pid="$(pid_of)"; then
+    rm -f "$PID_FILE"
+    log_msg "not running (nothing to stop)"
+    return 0
+  fi
+
+  log_msg "stopping strata host (pid=${pid}); engine unloads with the host, allowing up to ${STOP_TIMEOUT}s"
+  kill -TERM "$pid" 2> /dev/null || true
+
+  local waited=0
+  while kill -0 "$pid" 2> /dev/null && [ "$waited" -lt "$STOP_TIMEOUT" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  if kill -0 "$pid" 2> /dev/null; then
+    log_msg "host did not exit within ${STOP_TIMEOUT}s, sending SIGKILL"
+    kill -KILL "$pid" 2> /dev/null || true
+  fi
+
+  # 尽力清理残留的引擎子进程（正常路径下引擎随 host 退出）
+  if command -v pkill > /dev/null 2>&1 && [ -n "${TRIM_USERNAME:-}" ]; then
+    local stragglers
+    stragglers="$(pgrep -u "$TRIM_USERNAME" -f 'components/engine' 2> /dev/null || true)"
+    if [ -n "$stragglers" ]; then
+      log_msg "killing leftover engine processes: $(echo "$stragglers" | tr '\n' ' ')"
+      pkill -u "$TRIM_USERNAME" -f 'components/engine' 2> /dev/null || true
+    fi
+  fi
+
+  rm -f "$PID_FILE"
+  log_msg "stopped (waited ${waited}s)"
+  return 0
+}
+
+status_app() {
+  pid_of > /dev/null || return 3
+  setup_env > /dev/null 2>&1 || true
+  probe_ready || return 3
+  return 0
+}
+
+case "$1" in
+  start)
+    start_app
+    ;;
+  stop)
+    stop_app
+    ;;
+  status)
+    status_app
+    exit $?
+    ;;
+  *)
+    echo "Unknown command: $1" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+    ;;
+esac
+
+exit 0

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Strata for fnOS — upgrade_callback
+# 升级文件应用后执行：补齐运行时配置、记录版本变化。服务是否重启由系统决定；
+# 若系统未自动重启，用户可在应用中心手动启动。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR}/upgrade.log"
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+
+log "upgrade_callback: ${TRIM_OLD_APPVER:-unknown} -> ${TRIM_APPVER:-unknown}"
+
+# 配置目录中的 strata.env 属于用户数据，升级保留；仅当缺失时从新模板补齐。
+if [ ! -f "${TRIM_PKGETC}/strata.env" ] && [ -f "${TRIM_APPDEST}/config/strata.env.example" ]; then
+  cp "${TRIM_APPDEST}/config/strata.env.example" "${TRIM_PKGETC}/strata.env" \
+    && log "created missing ${TRIM_PKGETC}/strata.env from new template"
+fi
+
+{
+  echo "appname=${TRIM_APPNAME}"
+  echo "version=${TRIM_APPVER:-unknown}"
+  echo "previous_version=${TRIM_OLD_APPVER:-unknown}"
+  echo "strata_version=$(cat "${TRIM_APPDEST}/strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
+  echo "upgraded_at=$(date '+%Y-%m-%d %H:%M:%S')"
+} > "${TRIM_PKGETC}/install-meta.conf" 2> /dev/null
+
+log "upgrade_callback done"
+exit 0

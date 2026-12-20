@@ -1,0 +1,49 @@
+name: Build fpk
+
+# 云端构建 Strata for fnOS 的 .fpk 包（无需本地 Linux/WSL 环境）。
+# 用法：仓库页面 → Actions → Build fpk → Run workflow。
+# 可填写 Strata 版本（留空 = 最新正式版）与 fpk 修订号。
+
+on:
+  workflow_dispatch:
+    inputs:
+      strata_version:
+        description: "Strata version to build (empty = latest release)"
+        required: false
+        type: string
+        default: ""
+      rev:
+        description: "fpk revision (appended as <strata>.<rev>)"
+        required: false
+        type: string
+        default: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Ed25519 self-test
+        run: python tools/fpk-build/verify_release.py --selftest
+
+      - name: Build fpk
+        run: |
+          ARGS="--rev ${{ inputs.rev }}"
+          if [ -n "${{ inputs.strata_version }}" ]; then
+            ARGS="$ARGS --version ${{ inputs.strata_version }}"
+          fi
+          python tools/fpk-build/build.py $ARGS
+
+      - name: Upload fpk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-fpk
+          path: build/*.fpk
+          if-no-files-found: error

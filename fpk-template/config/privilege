@@ -1,0 +1,8 @@
+{
+  "defaults": {
+    "run-as": "package"
+  },
+  "username": "strata",
+  "groupname": "strata",
+  "join-groups": ["video", "render"]
+}

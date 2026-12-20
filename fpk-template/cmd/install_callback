@@ -1,0 +1,57 @@
+#!/bin/bash
+# Strata for fnOS — install_callback
+# 在安装文件应用后执行：生成运行时配置、检查包用户的 GPU 权限与 memlock、
+# 记录安装元数据。全部为尽力而为（best-effort），失败只记日志不阻断安装。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR}/install.log"
+mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+
+log "install_callback start (app=${TRIM_APPNAME} ver=${TRIM_APPVER:-unknown} run-as=$(id -un 2>/dev/null || echo unknown))"
+
+# 1) 运行时环境变量文件（用户可覆盖项；默认值由 cmd/main 注入）
+if [ ! -f "${TRIM_PKGETC}/strata.env" ]; then
+  if [ -f "${TRIM_APPDEST}/config/strata.env.example" ]; then
+    cp "${TRIM_APPDEST}/config/strata.env.example" "${TRIM_PKGETC}/strata.env" \
+      && log "created ${TRIM_PKGETC}/strata.env from example"
+  fi
+fi
+
+# 2) 包用户 GPU 设备可读性检查（仅警告；修复步骤见 docs/fnos-integration.md）
+if command -v runuser > /dev/null 2>&1 && id "$TRIM_USERNAME" > /dev/null 2>&1; then
+  for dev in /dev/nvidia0 /dev/dri/renderD128; do
+    [ -e "$dev" ] || continue
+    if ! runuser -u "$TRIM_USERNAME" -- test -r "$dev" 2> /dev/null; then
+      log "WARNING: package user '${TRIM_USERNAME}' cannot read ${dev}. Local inference may fail; see docs/fnos-integration.md (GPU permissions)."
+    fi
+  done
+  # 附加组检查（config/privilege 声明了 video/render）
+  if ! id "$TRIM_USERNAME" 2> /dev/null | grep -qE 'video|render'; then
+    log "WARNING: '${TRIM_USERNAME}' has no video/render supplementary groups; GPU device access may be denied."
+  fi
+fi
+
+# 3) memlock：引擎需要锁定内存（官方 Docker 使用 memlock unlimited）。
+#    仅当当前 hard limit 非 unlimited 且以 root 运行时，写入标准 limits.d 配置。
+if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME:-}" ]; then
+  CUR_HARD="$(ulimit -Hl)"
+  if [ "$CUR_HARD" != "unlimited" ]; then
+    LIMITS_FILE="/etc/security/limits.d/90-strata.conf"
+    printf '%s soft memlock unlimited\n%s hard memlock unlimited\n' "$TRIM_USERNAME" "$TRIM_USERNAME" > "$LIMITS_FILE" \
+      && log "wrote ${LIMITS_FILE} (memlock unlimited for ${TRIM_USERNAME}); previous hard limit: ${CUR_HARD}"
+  else
+    log "memlock hard limit already unlimited"
+  fi
+fi
+
+# 4) 安装元数据（升级脚本用于对比）
+{
+  echo "appname=${TRIM_APPNAME}"
+  echo "version=${TRIM_APPVER:-unknown}"
+  echo "strata_version=$(cat "${TRIM_APPDEST}/strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
+  echo "installed_at=$(date '+%Y-%m-%d %H:%M:%S')"
+} > "${TRIM_PKGETC}/install-meta.conf" 2> /dev/null
+log "install_callback done"
+
+exit 0

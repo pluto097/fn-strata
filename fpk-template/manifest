@@ -1,0 +1,14 @@
+appname=strata
+version=0.0.0
+display_name=Strata
+desc=在 NAS 上本地运行大模型：聊天、模型库、引擎管理与 OpenAI 兼容 API。基于 Strata 官方构件。
+maintainer=pluto097
+maintainer_url=https://github.com/pluto097/fn-strata
+source=thirdparty
+platform=x86
+desktop_uidir=ui
+desktop_applaunchname=strata.main
+os_min_version=1.1.3100
+ctl_stop=true
+service_port=8791
+checkport=true

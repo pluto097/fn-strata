@@ -1,0 +1,11 @@
+#!/bin/bash
+# Strata for fnOS — upgrade_init
+# 升级文件应用前执行：停止正在运行的服务。应用数据（@apphome/@appdata/数据共享卷）
+# 位于安装目录之外，升级不会触碰。
+set -u
+
+MAIN="${TRIM_APPDEST}/cmd/main"
+if [ -x "$MAIN" ]; then
+  "$MAIN" stop >> "${TRIM_PKGVAR}/upgrade.log" 2>&1 || true
+fi
+exit 0

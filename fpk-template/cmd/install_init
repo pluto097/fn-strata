@@ -1,0 +1,25 @@
+#!/bin/bash
+# Strata for fnOS — install_init
+# 在安装文件应用前执行（可能以特权运行）。只做最小必要的检查，不改动系统。
+set -u
+
+fail() {
+  echo "$1" > "$TRIM_TEMP_LOGFILE"
+  exit 1
+}
+
+# Strata 的 Linux 引擎目前只有 x86_64 构建。
+ARCH="$(uname -m)"
+if [ "$ARCH" != "x86_64" ]; then
+  fail "Strata 仅支持 x86_64 设备（当前架构：${ARCH}）。"
+fi
+
+# GPU 设备探测仅用于日志提示；是否可运行由应用内引擎检测给出权威结论。
+GPU_FOUND=0
+[ -e /dev/dri/renderD128 ] && GPU_FOUND=1
+if compgen -G "/dev/nvidia[0-9]*" > /dev/null 2>&1; then GPU_FOUND=1; fi
+if [ "$GPU_FOUND" -eq 0 ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - WARNING: no GPU device nodes found (/dev/nvidia* or /dev/dri/renderD*). The Strata UI will still work for external model APIs, but local inference needs a supported GPU." >> "${TRIM_PKGVAR:-/tmp}/strata-install-init.log"
+fi
+
+exit 0

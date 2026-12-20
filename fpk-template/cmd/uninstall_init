@@ -1,0 +1,10 @@
+#!/bin/bash
+# Strata for fnOS — uninstall_init
+# 卸载文件移除前执行：停止服务，避免文件删除后进程仍在运行。
+set -u
+
+MAIN="${TRIM_APPDEST}/cmd/main"
+if [ -x "$MAIN" ]; then
+  "$MAIN" stop >> "${TRIM_PKGVAR:-/tmp}/strata-uninstall.log" 2>&1 || true
+fi
+exit 0

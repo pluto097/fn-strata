@@ -1,0 +1,13 @@
+#!/bin/bash
+# Strata for fnOS — config_callback
+# 配置变更后执行：若应用正在运行则重启，使新配置（如 strata.env 修改、端口变化）生效。
+set -u
+
+MAIN="${TRIM_APPDEST}/cmd/main"
+[ -x "$MAIN" ] || exit 0
+
+if "$MAIN" status > /dev/null 2>&1; then
+  "$MAIN" stop >> "${TRIM_PKGVAR}/config.log" 2>&1 || true
+  "$MAIN" start >> "${TRIM_PKGVAR}/config.log" 2>&1 || true
+fi
+exit 0

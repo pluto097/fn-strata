@@ -1,0 +1,17 @@
+# Build pins for the fn-strata fpk pipeline.
+
+[strata]
+# Leave empty to track the latest official release.
+# Set e.g. "0.2.35" to pin a specific Strata version.
+version = ""
+
+[fpk]
+# Revision appended to the Strata version in the fpk version field:
+# fpk version = <strata version>-<rev> (fnpack requires x.y.z[-r], e.g. 0.2.35-1).
+# Bump after rebuilding the same Strata version with template/script changes.
+rev = 1
+
+[fnpack]
+# Official fnOS packing tool (downloaded automatically if not on PATH).
+version = "1.3.4"
+base_url = "https://static2.fnnas.com/fnpack"

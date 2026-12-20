@@ -1,0 +1,19 @@
+# 构建产物与缓存（可由构建脚本重新生成，不入库）
+build/
+*.fpk
+
+# 下载缓存
+.cache/
+
+# 本地构建工具二进制（fnpack 等，由脚本自动下载）
+tools/fpk-build/bin/
+
+# Python
+__pycache__/
+*.pyc
+
+# 操作系统/编辑器杂项
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
