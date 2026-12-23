@@ -30,6 +30,12 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { Writable, Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 
 // --------------------------------------------------------------------------
 // 配置解析
@@ -79,7 +85,7 @@ function log(msg) {
 // 注意：PREFIX 已通过 URL 安全字符校验，可安全内插进脚本字符串。
 
 const ADAPTER =
-  `<script>window.__STRATA_HOST__="${PREFIX}";(function(){` +
+  `<script>window.__FNOS_PREFIX__="${PREFIX}";window.__STRATA_HOST__="${PREFIX}";(function(){` +
   `var P="${PREFIX}";` +
   `function fixPath(p){if(p.slice(0,5)==="/api/"||p.slice(0,7)==="/icons/"||p.slice(0,8)==="/assets/")return P+p;return p;}` +
   `function fixUrl(u){if(typeof u!=="string")return u;` +
@@ -107,12 +113,16 @@ const ADAPTER =
   `var oe=window.EventSource;if(oe){window.EventSource=function(u,init){return new oe(fixUrl(typeof u==="string"?u:String(u)),init);};}` +
   `})();</script>`;
 
+// fnOS 应用内面板脚本（右下角悬浮按钮：应用更新 + 存储迁移）。仅网关注入；
+// 8791 端口入口不经过 shim，自然没有（widget.js 缺失时脚本 404，无副作用）。
+const WIDGET_TAG = `<script src="${PREFIX}/__fnos/widget.js" defer></script>`;
+
 function injectAdapter(html) {
   const i = html.lastIndexOf('</head>');
-  if (i >= 0) return html.slice(0, i) + ADAPTER + html.slice(i);
+  if (i >= 0) return html.slice(0, i) + ADAPTER + WIDGET_TAG + html.slice(i);
   const j = html.indexOf('<body');
-  if (j >= 0) return html.slice(0, j) + ADAPTER + html.slice(j);
-  return ADAPTER + html;
+  if (j >= 0) return html.slice(0, j) + ADAPTER + WIDGET_TAG + html.slice(j);
+  return ADAPTER + WIDGET_TAG + html;
 }
 
 function decompress(buf, encoding) {
@@ -122,6 +132,544 @@ function decompress(buf, encoding) {
   if (enc === 'deflate') return zlib.inflateSync(buf);
   if (enc === 'br') return zlib.brotliDecompressSync(buf);
   return null; // 未知编码：放弃注入，原样直通
+}
+
+// --------------------------------------------------------------------------
+// fnOS 面板：/app/fn-strata/__fnos/* —— 应用内更新 + 存储迁移
+// --------------------------------------------------------------------------
+// 路由（除 widget.js/sdk.js 外全部 JSON）：
+//   GET  /__fnos/update            检查新 fpk（GitHub Releases feed，6 小时缓存）
+//   POST /__fnos/update/download   下载新 fpk 到 $TRIM_PKGTMP/updates/（异步，202）
+//   GET  /__fnos/update/status     下载进度 / sha256 校验结果
+//   POST /__fnos/update/install    校验 sha256 后 appcenter-cli install-fpk（sudoers 免密）
+//   GET  /__fnos/storage           当前存储目录 + host 生效模型目录 + 迁移进度
+//   POST /__fnos/storage           写存储键到 strata.env（可选：切换 host 模型目录 / 重启）
+//   POST /__fnos/storage/migrate   旧存储根迁移到新根（异步，202）
+//   GET  /__fnos/widget.js         面板脚本（ADAPTER 注入官方 UI）
+//   GET  /__fnos/sdk.js            @trimjs/web-app（build.py 内置；目录选择器授权）
+//
+// feed 地址可用 STRATA_UPDATE_FEED（strata.env）覆盖，便于镜像/内网源。
+
+const SHIM_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WIDGET_FILE = path.join(SHIM_DIR, 'widget.js');
+const SDK_FILE = path.join(SHIM_DIR, 'vendor', 'trim-sdk.js');
+
+const PKGTMP = process.env.TRIM_PKGTMP || path.join(os.tmpdir(), 'fn-strata-fnos');
+const PKGVAR = process.env.TRIM_PKGVAR || PKGTMP;
+const PKGETC = process.env.TRIM_PKGETC || path.join(os.tmpdir(), 'fn-strata-fnos-etc');
+const UPDATES_DIR = path.join(PKGTMP, 'updates');
+const UPDATE_CACHE_FILE = path.join(PKGTMP, 'update-cache.json');
+const UPDATE_STATE_FILE = path.join(PKGTMP, 'update-state.json');
+const MIGRATE_STATE_FILE = path.join(PKGTMP, 'migrate-state.json');
+const UPDATE_LOG = path.join(PKGVAR, 'update.log');
+const UPDATE_CONF_FILE = path.join(PKGETC, 'update.conf');
+const ENV_FILE = path.join(PKGETC, 'strata.env');
+const FEED_URL = process.env.STRATA_UPDATE_FEED ||
+  'https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json';
+const FEED_TTL_MS = 6 * 60 * 60 * 1000;
+
+function json(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonFile(p, fallback) {
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return fallback; }
+}
+
+function writeJsonFile(p, obj) {
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = p + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(obj));
+    fs.renameSync(tmp, p);
+  } catch (e) { log(`writeJsonFile ${p}: ${e.message}`); }
+}
+
+// install_callback/upgrade_callback 写入：appcenter-cli 路径 + sudoers 是否就绪。
+function readUpdateConf() {
+  const out = { APPCENTER_CLI: '', SUDOERS_OK: '0' };
+  try {
+    for (const line of fs.readFileSync(UPDATE_CONF_FILE, 'utf8').split('\n')) {
+      const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+      if (m) out[m[1]] = m[2];
+    }
+  } catch { /* 未写入（旧安装升级上来 / 回调失败）：按手动模式处理 */ }
+  return out;
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+// semver 比较："0.2.35-4" vs "0.2.35"（无 -rev 视为 0）。>0 表示 a 更新。
+function versionCmp(a, b) {
+  const parse = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-(\d+))?$/.exec(String(v || '').trim());
+    return m ? { maj: +m[1], min: +m[2], pat: +m[3], rev: m[4] ? +m[4] : 0 } : null;
+  };
+  const pa = parse(a), pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (const k of ['maj', 'min', 'pat', 'rev']) {
+    if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+  }
+  return 0;
+}
+
+async function fetchFeed(force) {
+  const cache = readJsonFile(UPDATE_CACHE_FILE, null);
+  const fresh = cache && cache.data && (Date.now() - (cache.fetchedAt || 0)) < FEED_TTL_MS;
+  if (!force && fresh) return { data: cache.data, cached: true };
+  const resp = await fetch(FEED_URL, { redirect: 'follow', signal: AbortSignal.timeout(10_000) });
+  if (!resp.ok) throw new Error(`feed HTTP ${resp.status}`);
+  const data = await resp.json();
+  if (!data || !data.fpk_version) throw new Error('feed missing fpk_version');
+  writeJsonFile(UPDATE_CACHE_FILE, { fetchedAt: Date.now(), data });
+  return { data, cached: false };
+}
+
+// host 每次启动随机 token：从它自己服务的 HTML 里抓（与页面 meta 同源同值）。
+let _tokenCache = { at: 0, token: '' };
+async function hostToken() {
+  if (_tokenCache.token && Date.now() - _tokenCache.at < 60_000) return _tokenCache.token;
+  const resp = await fetch(`http://${TARGET_HOST}:${TARGET_PORT}/`, { signal: AbortSignal.timeout(5_000) });
+  const html = await resp.text();
+  const m = /name="strata-token"\s+content="([0-9a-f]{64})"/.exec(html);
+  _tokenCache = { at: Date.now(), token: m ? m[1] : '' };
+  return _tokenCache.token;
+}
+
+function hostHeaders(token) {
+  const h = { Origin: `http://${TARGET_HOST}:${TARGET_PORT}` };
+  if (token) h['x-strata-token'] = token;
+  return h;
+}
+
+// host 当前生效的模型目录（state.modelsDir 优先于 STRATA_MODELS_DIR 环境变量）。
+async function hostModelsDir() {
+  try {
+    const token = await hostToken();
+    if (!token) return null;
+    const resp = await fetch(`http://${TARGET_HOST}:${TARGET_PORT}/api/native`,
+      { headers: hostHeaders(token), signal: AbortSignal.timeout(5_000) });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data.downloadDirectory ?? data.modelsDir ?? null;
+  } catch { return null; }
+}
+
+// sudo -n appcenter-cli ...（detached，输出追加 $TRIM_PKGVAR/update.log）。
+// sudoers 未就绪时返回 null，调用方退化为手动模式。
+function appcenterSpawn(args) {
+  const conf = readUpdateConf();
+  if (conf.SUDOERS_OK !== '1' || !conf.APPCENTER_CLI) return null;
+  try {
+    fs.mkdirSync(PKGVAR, { recursive: true });
+    const fd = fs.openSync(UPDATE_LOG, 'a');
+    const child = spawn('sudo', ['-n', conf.APPCENTER_CLI, ...args], {
+      detached: true, stdio: ['ignore', fd, fd],
+    });
+    child.on('error', (e) => log(`appcenter spawn: ${e.message}`));
+    child.unref();
+    return conf.APPCENTER_CLI;
+  } catch (e) { log(`appcenter spawn: ${e.message}`); return null; }
+}
+
+// strata.env 行级写入：已有键替换、新键追加，保留注释与其他键；LF、原子 rename。
+function envWrite(keys) {
+  fs.mkdirSync(PKGETC, { recursive: true });
+  let lines = [];
+  try { lines = fs.readFileSync(ENV_FILE, 'utf8').split('\n'); } catch { /* 首次创建 */ }
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  for (const [key, value] of Object.entries(keys)) {
+    const line = `${key}=${value}`;
+    const re = new RegExp(`^\\s*${key}=`);
+    const idx = lines.findIndex((l) => re.test(l));
+    if (idx >= 0) lines[idx] = line;
+    else lines.push(line);
+  }
+  const tmp = ENV_FILE + '.tmp';
+  fs.writeFileSync(tmp, lines.join('\n') + '\n', 'utf8');
+  fs.renameSync(tmp, ENV_FILE);
+}
+
+function checkDir(p, label) {
+  if (!p || typeof p !== 'string' || !p.startsWith('/')) {
+    throw new Error(`${label}: 必须是绝对路径`);
+  }
+  fs.mkdirSync(p, { recursive: true });
+  fs.accessSync(p, fs.constants.W_OK);
+  return p;
+}
+
+function defaultStorageRoot() {
+  const share = (process.env.TRIM_DATA_SHARE_PATHS || '').split(':')[0];
+  if (share && fs.existsSync(share)) return share;
+  return process.env.TRIM_PKGVAR || '/tmp';
+}
+
+// --- 下载（异步执行；调用方立即 202，前端轮询 update/status）---
+let downloadRunning = false;
+async function startDownload(info) {
+  downloadRunning = true;
+  const { url, sha256, filename, version } = info;
+  const finalPath = path.join(UPDATES_DIR,
+    filename || `fn-strata-${version || 'update'}.fpk`);
+  const state = {
+    status: 'downloading', url, filename: path.basename(finalPath),
+    path: finalPath, sha256: sha256 || null, sha256ok: null,
+    received: 0, total: 0, startedAt: Date.now(),
+  };
+  writeJsonFile(UPDATE_STATE_FILE, state);
+  const hash = crypto.createHash('sha256');
+  let lastTick = 0;
+  try {
+    fs.mkdirSync(UPDATES_DIR, { recursive: true });
+    const resp = await fetch(url, { redirect: 'follow' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    state.total = Number(resp.headers.get('content-length') || 0);
+    const tmp = finalPath + '.part';
+    const ws = fs.createWriteStream(tmp);
+    class Sink extends Writable {
+      _write(chunk, enc, cb) {
+        hash.update(chunk);
+        state.received += chunk.length;
+        if (Date.now() - lastTick > 500) {
+          lastTick = Date.now();
+          writeJsonFile(UPDATE_STATE_FILE, state);
+        }
+        if (ws.write(chunk)) cb();
+        else ws.once('drain', cb);
+      }
+      _final(cb) { ws.end(cb); }
+    }
+    await pipeline(Readable.fromWeb(resp.body), new Sink());
+    await new Promise((resolve, reject) =>
+      ws.on('close', resolve).on('error', reject));
+    const digest = hash.digest('hex');
+    state.sha256ok = !sha256 || digest.toLowerCase() === String(sha256).toLowerCase();
+    fs.renameSync(tmp, finalPath);
+    state.path = finalPath;
+    state.status = 'done';
+    state.finishedAt = Date.now();
+  } catch (e) {
+    state.status = 'error';
+    state.error = String((e && e.message) || e);
+  }
+  writeJsonFile(UPDATE_STATE_FILE, state);
+  downloadRunning = false;
+  return state;
+}
+
+// --- 迁移（异步执行；进度写 migrate-state.json，GET storage 一并返回）---
+let migrateRunning = false;
+async function walkStats(p) {
+  let files = 0, bytes = 0;
+  async function walk(dir) {
+    const ents = await fs.promises.readdir(dir, { withFileTypes: true });
+    for (const e of ents) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(full);
+      else if (e.isFile()) { files++; bytes += (await fs.promises.stat(full)).size; }
+    }
+  }
+  await walk(p);
+  return { files, bytes };
+}
+
+async function copyTree(src, dst, state) {
+  await fs.promises.mkdir(dst, { recursive: true });
+  const ents = await fs.promises.readdir(src, { withFileTypes: true });
+  for (const e of ents) {
+    const s = path.join(src, e.name), d = path.join(dst, e.name);
+    if (e.isDirectory()) await copyTree(s, d, state);
+    else if (e.isFile()) {
+      await fs.promises.copyFile(s, d);
+      state.copiedBytes += (await fs.promises.stat(s)).size;
+      writeJsonFile(MIGRATE_STATE_FILE, state);
+    } else if (e.isSymbolicLink()) {
+      const t = await fs.promises.readlink(s);
+      await fs.promises.symlink(t, d).catch(() => {});
+    }
+  }
+}
+
+async function startMigrate(to) {
+  migrateRunning = true;
+  const oldRoot = process.env.STRATA_STORAGE_ROOT || defaultStorageRoot();
+  const state = {
+    status: 'running', from: oldRoot, to,
+    moved: [], skipped: [], errors: [], copiedBytes: 0, startedAt: Date.now(),
+  };
+  writeJsonFile(MIGRATE_STATE_FILE, state);
+  try {
+    if (path.resolve(to) === path.resolve(oldRoot)) {
+      throw new Error('新旧存储根相同，无需迁移');
+    }
+    fs.mkdirSync(to, { recursive: true });
+    for (const sub of ['strata-data', 'workspace', 'models']) {
+      const src = path.join(oldRoot, sub);
+      const dst = path.join(to, sub);
+      state.phase = sub;
+      writeJsonFile(MIGRATE_STATE_FILE, state);
+      if (!fs.existsSync(src)) { state.skipped.push(`${sub}（不存在）`); continue; }
+      if (fs.existsSync(dst)) {
+        const dStats = await walkStats(dst);
+        if (dStats.files > 0) {
+          state.skipped.push(`${sub}（目标已有数据，未覆盖）`);
+          continue;
+        }
+      }
+      try {
+        try {
+          fs.renameSync(src, dst); // 同设备：瞬时
+        } catch (e) {
+          if (e.code !== 'EXDEV') throw e;
+          await copyTree(src, dst, state); // 跨设备：复制 + 校验 + 删源
+          const a = await walkStats(src), b = await walkStats(dst);
+          if (a.files !== b.files || a.bytes !== b.bytes) {
+            throw new Error(`复制校验失败 src=${a.files}个/${a.bytes}B dst=${b.files}个/${b.bytes}B`);
+          }
+          fs.rmSync(src, { recursive: true, force: true });
+        }
+        state.moved.push(sub);
+      } catch (e) {
+        state.errors.push(`${sub}: ${String((e && e.message) || e)}`);
+      }
+      writeJsonFile(MIGRATE_STATE_FILE, state);
+    }
+    state.status = 'done';
+    state.finishedAt = Date.now();
+  } catch (e) {
+    state.status = 'error';
+    state.error = String((e && e.message) || e);
+  }
+  writeJsonFile(MIGRATE_STATE_FILE, state);
+  migrateRunning = false;
+  return state;
+}
+
+// 网关只转发前缀下请求；本地 TCP 调试模式允许无前缀直达（与反代行为一致）。
+function fnosSubpath(pathname) {
+  const base = PREFIX + '/__fnos';
+  if (pathname === base || pathname.startsWith(base + '/')) return pathname.slice(PREFIX.length);
+  if (pathname === '/__fnos' || pathname.startsWith('/__fnos/')) return pathname;
+  return null;
+}
+
+async function handleFnos(req, res, sub, params) {
+  const route = `${req.method} ${sub.replace(/\/+$/, '') || '/'}`;
+
+  if (route === 'GET /__fnos/update') {
+    let feed = null, feedError = null, cached = false;
+    try {
+      const r = await fetchFeed(params.get('force') === '1');
+      feed = r.data;
+      cached = r.cached;
+    } catch (e) { feedError = String((e && e.message) || e); }
+    const current = process.env.TRIM_APPVER || null;
+    const out = { current, feedUrl: FEED_URL, cached };
+    if (feed) {
+      out.latest = feed.fpk_version;
+      out.strata_version = feed.strata_version || null;
+      out.changelog = feed.changelog || '';
+      out.url = feed.url || null;
+      out.sha256 = feed.sha256 || null;
+      out.filename = feed.filename || null;
+      out.published_at = feed.published_at || null;
+      out.hasUpdate = current ? versionCmp(feed.fpk_version, current) > 0 : false;
+    }
+    if (feedError) out.feedError = feedError;
+    return json(res, 200, out);
+  }
+
+  if (route === 'POST /__fnos/update/download') {
+    if (downloadRunning) return json(res, 409, { error: '已有下载在进行中' });
+    let info = {};
+    try { info = JSON.parse((await readBody(req)) || '{}'); }
+    catch { return json(res, 400, { error: 'bad json body' }); }
+    if (!info.url) {
+      try {
+        const feed = (await fetchFeed(false)).data;
+        info = {
+          url: feed.url, sha256: feed.sha256, filename: feed.filename,
+          version: feed.fpk_version, ...info,
+        };
+      } catch (e) {
+        return json(res, 502, {
+          error: '更新 feed 不可用：' + String((e && e.message) || e),
+        });
+      }
+    }
+    if (!info.url) return json(res, 400, { error: '没有下载地址（feed 缺 url？）' });
+    startDownload(info).catch(() => {});
+    return json(res, 202, { status: 'downloading', url: info.url });
+  }
+
+  if (route === 'GET /__fnos/update/status') {
+    return json(res, 200, readJsonFile(UPDATE_STATE_FILE, { status: 'idle' }));
+  }
+
+  if (route === 'POST /__fnos/update/install') {
+    const st = readJsonFile(UPDATE_STATE_FILE, null);
+    if (!st || st.status !== 'done' || !st.path || !fs.existsSync(st.path)) {
+      return json(res, 409, { error: '还没有下载完成的安装包，请先点「下载更新」' });
+    }
+    if (st.sha256ok === false) {
+      return json(res, 409, { error: 'sha256 校验不通过，拒绝安装' });
+    }
+    const conf = readUpdateConf();
+    if (conf.SUDOERS_OK === '1' && conf.APPCENTER_CLI) {
+      const cli = appcenterSpawn(['install-fpk', st.path]);
+      if (cli) return json(res, 200, { status: 'installing', log: UPDATE_LOG });
+    }
+    return json(res, 200, {
+      status: 'manual',
+      url: st.url || null,
+      filename: st.filename,
+      path: st.path,
+      instructions: [
+        '免密 sudo 未配置（appcenter-cli 缺失或 sudoers 写入失败），请手动安装：',
+        '方式一（SSH，root）：',
+        `  ${conf.APPCENTER_CLI || 'appcenter-cli'} install-fpk ${st.path}`,
+        '方式二：fnOS 应用中心 → 手动安装 → 选择上面的文件。',
+      ],
+    });
+  }
+
+  if (route === 'GET /__fnos/storage') {
+    const conf = readUpdateConf();
+    return json(res, 200, {
+      storageRoot: process.env.STRATA_STORAGE_ROOT || defaultStorageRoot(),
+      dataDir: process.env.XDG_DATA_HOME || null,
+      workspace: process.env.STRATA_WORKSPACE || null,
+      modelsDir: process.env.STRATA_MODELS_DIR || null,
+      hostModelsDir: await hostModelsDir(),
+      sdkAvailable: fs.existsSync(SDK_FILE),
+      appcenter: { cli: conf.APPCENTER_CLI || null, sudoers: conf.SUDOERS_OK === '1' },
+      migrate: readJsonFile(MIGRATE_STATE_FILE, null),
+      update: readJsonFile(UPDATE_STATE_FILE, null),
+    });
+  }
+
+  if (route === 'POST /__fnos/storage') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); }
+    catch { return json(res, 400, { error: 'bad json body' }); }
+    const keys = {};
+    const hostApi = { attempted: false };
+    try {
+      if (body.storageDir) keys.STRATA_STORAGE_DIR = checkDir(body.storageDir, 'storageDir');
+      if (body.dataDir) keys.STRATA_DATA_DIR = checkDir(body.dataDir, 'dataDir');
+      if (body.workspaceDir) keys.STRATA_WORKSPACE = checkDir(body.workspaceDir, 'workspaceDir');
+      if (body.modelsDir) keys.STRATA_MODELS_DIR = checkDir(body.modelsDir, 'modelsDir');
+      if (!Object.keys(keys).length) return json(res, 400, { error: '没有要写入的目录' });
+      envWrite(keys);
+      // 模型目录：同步调用 host 官方接口（state.modelsDir 优先于环境变量），
+      // 否则冷启动后 host 仍按旧目录加载模型，界面看起来"没生效"。
+      if (keys.STRATA_MODELS_DIR) {
+        hostApi.attempted = true;
+        try {
+          const token = await hostToken();
+          if (!token) {
+            hostApi.error = 'host token 不可用（host 未启动？）';
+          } else {
+            const resp = await fetch(
+              `http://${TARGET_HOST}:${TARGET_PORT}/api/storage/models-directory`, {
+                method: 'POST',
+                headers: { ...hostHeaders(token), 'content-type': 'application/json' },
+                body: JSON.stringify({ directory: keys.STRATA_MODELS_DIR, unload: true }),
+                signal: AbortSignal.timeout(30_000),
+              });
+            hostApi.status = resp.status;
+            if (!resp.ok) hostApi.error = (await resp.text()).slice(0, 200);
+          }
+        } catch (e) { hostApi.error = String((e && e.message) || e); }
+      }
+      let restart = 'none';
+      if (body.restart) {
+        const conf = readUpdateConf();
+        if (conf.SUDOERS_OK === '1' && conf.APPCENTER_CLI) {
+          try {
+            fs.mkdirSync(PKGVAR, { recursive: true });
+            const fd = fs.openSync(UPDATE_LOG, 'a');
+            const child = spawn('sh', ['-c',
+              `sleep 1; sudo -n ${conf.APPCENTER_CLI} stop fn-strata; sleep 3; ` +
+              `sudo -n ${conf.APPCENTER_CLI} start fn-strata`],
+              { detached: true, stdio: ['ignore', fd, fd] });
+            child.on('error', () => {});
+            child.unref();
+            restart = 'started';
+          } catch { /* 落入下方 manual */ }
+        }
+      }
+      return json(res, 200, { ok: true, wrote: keys, hostApi, restart });
+    } catch (e) {
+      return json(res, 400, { error: String((e && e.message) || e) });
+    }
+  }
+
+  if (route === 'POST /__fnos/storage/migrate') {
+    if (migrateRunning) return json(res, 409, { error: '已有迁移在进行中' });
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); }
+    catch { return json(res, 400, { error: 'bad json body' }); }
+    const to = body.to || process.env.STRATA_STORAGE_DIR || null;
+    if (!to) return json(res, 400, { error: '缺少 to（新存储根绝对路径）' });
+    try { checkDir(to, 'to'); }
+    catch (e) { return json(res, 400, { error: e.message }); }
+    startMigrate(to).catch(() => {});
+    return json(res, 202, { status: 'started', to });
+  }
+
+  if (route === 'GET /__fnos/storage/migrate/status' || route === 'GET /__fnos/migrate/status') {
+    return json(res, 200, readJsonFile(MIGRATE_STATE_FILE, { status: 'idle' }));
+  }
+
+  if (route === 'GET /__fnos/widget.js') {
+    try {
+      const body = fs.readFileSync(WIDGET_FILE);
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'content-length': body.length,
+        'cache-control': 'no-store',
+      });
+      return res.end(body);
+    } catch { return json(res, 404, { error: 'widget.js missing' }); }
+  }
+
+  if (route === 'GET /__fnos/sdk.js') {
+    let src;
+    try { src = fs.readFileSync(SDK_FILE, 'utf8'); }
+    catch { return json(res, 404, { error: 'trim sdk not vendored（构建时未内置 npm 包）' }); }
+    // CJS 包 → 经典脚本：套 module/exports 壳，把默认导出挂到 window.TrimApp。
+    const body = '(function(){var module={exports:{}},exports=module.exports;\n' +
+      src + '\n;var __trim=(module.exports&&(module.exports.default||module.exports.TrimApp))' +
+      '||module.exports;if(window&&__trim)window.TrimApp=__trim;})();';
+    res.writeHead(200, {
+      'content-type': 'text/javascript; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+      'cache-control': 'no-store',
+    });
+    return res.end(body);
+  }
+
+  return json(res, 404, { error: `unknown __fnos route: ${req.method} ${sub}` });
 }
 
 // --------------------------------------------------------------------------
@@ -146,6 +694,15 @@ const server = http.createServer((req, res) => {
     const q = req.url.indexOf('?');
     const pathname = q === -1 ? req.url : req.url.slice(0, q);
     const search = q === -1 ? '' : req.url.slice(q);
+    // fnOS 面板路由：先于前缀 302 与反代拦截（见上方 __fnos 一节）。
+    const fnosSub = fnosSubpath(pathname);
+    if (fnosSub !== null) {
+      const sp = new URLSearchParams(search);
+      handleFnos(req, res, fnosSub, sp).catch((e) => {
+        if (!res.headersSent) json(res, 500, { error: String((e && e.message) || e) });
+      });
+      return;
+    }
     // fnOS 桌面入口 url 不带尾斜杠（/app/fn-strata）。UI 以 --base=./ 构建，
     // 相对资源（./assets/*）在 /app/fn-strata（无斜杠）下会以 /app/ 为基准解析
     // → 前缀外 404 → 黑屏。精确匹配前缀时 302 到带斜杠的目录形式。

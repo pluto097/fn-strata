@@ -39,6 +39,8 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -58,6 +60,9 @@ STRATA_REPO = "https://github.com/Niko1221/Strata.git"
 NODE_DIST = "https://nodejs.org/dist"
 USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
 GATEWAY_PREFIX = "/app/fn-strata"
+# fnOS 目录选择器 SDK（应用内存储面板用）：构建时 npm pack 内置进 shim，
+# 失败只警告不失败（widget 退化为手工输入路径）。版本钉死保证可复现。
+TRIM_SDK_PACKAGE = "@trimjs/web-app@0.7.0"
 # 载荷目录 / 产物名沿用新的 appname（fn-strata）：避免与旧的 "strata" 应用冲突。
 APPNAME = "fn-strata"
 # 官方应用图标（Tauri icons/icon.png）：fnOS 包图标 / 桌面入口图标源。
@@ -585,6 +590,36 @@ def _stub_payload() -> None:
         "control_version": "0.0.0", "stub": True}), encoding="utf-8")
 
 
+
+
+def _vendor_trim_sdk() -> None:
+    """把 @trimjs/web-app（fnOS 目录选择器 SDK）内置到 app/shim/vendor/。
+
+    gateway 的 GET __fnos/sdk.js 把它包成经典脚本喂给面板；npm 不可用或
+    下载失败时只警告——存储面板会退化为手工输入绝对路径。"""
+    dest = FPK_ROOT / "app" / "shim" / "vendor" / "trim-sdk.js"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            npm = "npm.cmd" if os.name == "nt" else "npm"  # Windows 上 npm 是 .cmd
+            subprocess.run(
+                [npm, "pack", TRIM_SDK_PACKAGE, "--pack-destination", str(tdp)],
+                check=True, capture_output=True, timeout=300)
+            tgz = next(tdp.glob("*.tgz"))
+            with tarfile.open(tgz) as tf:
+                member = tf.extractfile("package/dist/index.cjs")
+                if member is None:
+                    raise BuildError(f"{TRIM_SDK_PACKAGE} missing dist/index.cjs")
+                body = member.read().decode("utf-8")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _write_lf(dest, body)
+        log(f"vendored trim sdk ({TRIM_SDK_PACKAGE}) -> "
+            f"{dest.relative_to(REPO_ROOT)}")
+    except Exception as e:  # noqa: BLE001 — SDK 缺失不阻断构建
+        log(f"WARNING: trim sdk vendoring failed ({e}); "
+            "storage panel will fall back to manual path input")
+
+
 def stage_assemble(ctx: dict) -> None:
     if ctx.get("stub"):
         _stub_payload()
@@ -641,6 +676,7 @@ def stage_assemble(ctx: dict) -> None:
     if not ctx.get("stub"):
         _install_official_icons(version_meta_dir(
             str(info.get("strata_version") or ctx.get("version") or "0.0.0")))
+        _vendor_trim_sdk()
 
     strata_dir = FPK_ROOT / "app" / APPNAME
     strata_dir.mkdir(parents=True, exist_ok=True)
@@ -667,6 +703,15 @@ def stage_assemble(ctx: dict) -> None:
     manifest_path = FPK_ROOT / "manifest"
     text = manifest_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     text = re.sub(r"(?m)^version=.*$", f"version={fpk_version}", text, count=1)
+    changelog = ctx.get("changelog")
+    if changelog:
+        # manifest 是行式 kv：changelog 压成一行注入（模板里预置空 changelog=）。
+        flat = " ".join(str(changelog).split())
+        if re.search(r"(?m)^changelog=", text):
+            text = re.sub(r"(?m)^changelog=.*$", f"changelog={flat}", text, count=1)
+        else:
+            text = text.rstrip("\n") + f"\nchangelog={flat}\n"
+        ctx["fpk_changelog"] = flat
     _write_lf(manifest_path, text)
     ctx["fpk_version"] = fpk_version
     log(f"manifest version = {fpk_version}")
@@ -1203,6 +1248,42 @@ def stage_smoke(ctx: dict) -> None:
                         failures.append(f"missing token expected 403 bad-token, got {st_no}")
                     if st_ok != 403 and st_no == 403:
                         log(f"  guard: valid token -> {st_ok} (passed), missing -> 403 OK")
+
+                # --- fnOS 面板路由（__fnos）：更新检查 / 存储信息 / widget / SDK ---
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/update")
+                if st != 200:
+                    failures.append(f"GET __fnos/update -> {st}")
+                else:
+                    try:
+                        jd = json.loads(b)
+                    except ValueError:
+                        jd = {}
+                        failures.append("__fnos/update did not return JSON")
+                    if "current" not in jd and "feedError" not in jd:
+                        failures.append("__fnos/update payload missing current/feedError")
+                    log(f"  GET __fnos/update -> 200 (latest={jd.get('latest')}, "
+                        f"feedError={jd.get('feedError')})")
+                st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/storage")
+                if st != 200:
+                    failures.append(f"GET __fnos/storage -> {st}")
+                else:
+                    log("  GET __fnos/storage -> 200 OK")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/widget.js")
+                if st != 200 or "fw-btn" not in b:
+                    failures.append(f"GET __fnos/widget.js -> {st} (widget missing?)")
+                else:
+                    log("  GET __fnos/widget.js -> 200 OK")
+                st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/sdk.js")
+                if st not in (200, 404):
+                    failures.append(f"GET __fnos/sdk.js -> {st}")
+                else:
+                    log(f"  GET __fnos/sdk.js -> {st} "
+                        f"({'vendored' if st == 200 else 'not vendored (ok)'})")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/")
+                if "__fnos/widget.js" not in b or "__FNOS_PREFIX__" not in b:
+                    failures.append("served page missing widget tag / __FNOS_PREFIX__")
+                else:
+                    log("  page injection: widget tag + __FNOS_PREFIX__ OK")
         finally:
             if shim_proc.poll() is None:
                 shim_proc.terminate()
@@ -1255,6 +1336,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stub-payload", action="store_true",
                         help="TEST ONLY: fake payload to smoke-test the template "
                         "and fnpack steps without building the UI")
+    parser.add_argument("--changelog",
+                        help="path to a changelog file (markdown/plain); flattened "
+                        "to one line and injected into the manifest changelog= field")
     args = parser.parse_args(argv)
 
     pins = load_pins()
@@ -1265,6 +1349,8 @@ def main(argv: list[str] | None = None) -> int:
         "force_download": args.force_download,
         "no_download": args.no_download,
         "stub": args.stub_payload,
+        "changelog": (Path(args.changelog).read_text(encoding="utf-8")
+                      if args.changelog else ""),
     }
 
     if args.stub_payload:

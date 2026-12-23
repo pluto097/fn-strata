@@ -34,6 +34,8 @@ python tools/fpk-build/build.py --smoke
    dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`。
 4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
    → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
+   `npm pack @trimjs/web-app` 内置目录选择 SDK（失败仅警告）；`--changelog`
+   注入 manifest `changelog=`；
    合并模板 → `fnpack build --nosign`。
 
 产物 `build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`），溯源见 `build/MANIFEST.txt` 与
@@ -48,11 +50,38 @@ python tools/fpk-build/build.py --smoke
   tag = `fn-strata-<fpk版本>`；本仓库已有该 tag 的 GitHub Release → 跳过；
 - 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →
   upload-artifact → `gh release create`（附 `fn-strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
+- 随后 `gh release upload --clobber` 追加 `fn-strata-update.json`（应用内更新
+  feed，见下节）；changelog 由 workflow 自动生成一行并 `--changelog` 传入构建。
 - 手动：Actions → **Auto build fpk (Strata latest)** → Run workflow（inputs：`strata_version`、`rev`、`force`）。
 - `force=true`：即使该版本 Release 已存在也重建，并 `gh release upload --clobber` 覆盖资产。
 - 权限：workflow 自带 `permissions: contents: write`（用默认 GITHUB_TOKEN 发 Release）。
   公开仓库的 schedule 在 60 天无仓库活动后可能被 GitHub 自动停用（到 Actions 页面点一次启用即可）。
 - 依赖：ubuntu-latest + Python 3.12 + Node 24 + `pip install pillow`（图标缩放）。
+
+## 应用内更新 feed（终端用户）
+
+每次 Release 除 fpk 与 MANIFEST.txt 外还上传 `fn-strata-update.json`，供应用内
+右下角悬浮球「检查更新」读取：
+
+```json
+{
+  "fpk_version": "0.2.35-9",
+  "strata_version": "0.2.35",
+  "tag": "fn-strata-0.2.35-9",
+  "filename": "fn-strata-0.2.35-9.fpk",
+  "url": "https://github.com/pluto097/fn-strata/releases/download/fn-strata-0.2.35-9/fn-strata-0.2.35-9.fpk",
+  "sha256": "<fpk 的 sha256>",
+  "changelog": "<与 manifest changelog= 同源的一行说明>",
+  "published_at": "2026-12-23T00:00:00Z"
+}
+```
+
+- 网关默认读 `https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`
+  （6 小时缓存，面板可强制刷新）；自建镜像/私有部署时在 `strata.env` 设
+  `STRATA_UPDATE_FEED=<你的 feed 地址>` 覆盖。
+- 安装链：下载（流式 + SHA-256）→ `sudo -n appcenter-cli install-fpk`（sudoers 在
+  install/upgrade 回调预配）；sha256 不符拒装。细节见
+  [docs/fnos-integration.md](fnos-integration.md) §7.5/§12。
 
 ## 哪些更新不需要重打包
 

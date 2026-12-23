@@ -45,7 +45,39 @@ if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME:-}" ]; then
   fi
 fi
 
-# 4) 安装元数据（升级脚本用于对比）
+# 4) appcenter-cli 免密 sudo（应用内面板一键安装新 fpk 用）。尽力而为：
+#    找不到 CLI / 非 root / sudoers 校验失败时 SUDOERS_OK=0，
+#    应用内面板退化为手动模式（直接给下载链接与命令）。
+APPCLI="$(command -v appcenter-cli 2>/dev/null || true)"
+if [ -z "$APPCLI" ]; then
+  for c in /usr/bin/appcenter-cli /usr/local/bin/appcenter-cli /vol1/@appcenter/bin/appcenter-cli; do
+    [ -x "$c" ] && { APPCLI="$c"; break; }
+  done
+fi
+SUDOERS_OK=0
+SFD="/etc/sudoers.d/90-fn-strata-appcenter"
+if [ -n "$APPCLI" ] && [ -n "${TRIM_USERNAME:-}" ]; then
+  if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
+    printf '%s ALL=(root) NOPASSWD: %s install-fpk *, %s stop fn-strata, %s start fn-strata, %s restart fn-strata\n' \
+      "$TRIM_USERNAME" "$APPCLI" "$APPCLI" "$APPCLI" "$APPCLI" > "$SFD" 2>/dev/null
+    if [ -f "$SFD" ]; then
+      chmod 440 "$SFD" 2>/dev/null || true
+      if visudo -cf "$SFD" > /dev/null 2>&1; then
+        SUDOERS_OK=1
+      else
+        rm -f "$SFD" 2>/dev/null || true
+        log "WARNING: sudoers check failed for $SFD, removed it (in-app install falls back to manual mode)"
+      fi
+    fi
+  fi
+fi
+{
+  echo "APPCENTER_CLI=${APPCLI:-}"
+  echo "SUDOERS_OK=${SUDOERS_OK}"
+} > "${TRIM_PKGETC}/update.conf" 2> /dev/null
+log "update.conf: appcenter-cli=${APPCLI:-none} sudoers_ok=${SUDOERS_OK}"
+
+# 5) 安装元数据（升级脚本用于对比）
 {
   echo "appname=${TRIM_APPNAME}"
   echo "version=${TRIM_APPVER:-unknown}"

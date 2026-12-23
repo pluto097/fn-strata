@@ -15,6 +15,37 @@ if [ ! -f "${TRIM_PKGETC}/strata.env" ] && [ -f "${TRIM_APPDEST}/config/strata.e
     && log "created missing ${TRIM_PKGETC}/strata.env from new template"
 fi
 
+# appcenter-cli 免密 sudo（与 install_callback 相同；升级后重新探测，
+# CLI 路径或包用户变化时自愈）。尽力而为，失败不阻断升级。
+APPCLI="$(command -v appcenter-cli 2>/dev/null || true)"
+if [ -z "$APPCLI" ]; then
+  for c in /usr/bin/appcenter-cli /usr/local/bin/appcenter-cli /vol1/@appcenter/bin/appcenter-cli; do
+    [ -x "$c" ] && { APPCLI="$c"; break; }
+  done
+fi
+SUDOERS_OK=0
+SFD="/etc/sudoers.d/90-fn-strata-appcenter"
+if [ -n "$APPCLI" ] && [ -n "${TRIM_USERNAME:-}" ]; then
+  if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
+    printf '%s ALL=(root) NOPASSWD: %s install-fpk *, %s stop fn-strata, %s start fn-strata, %s restart fn-strata\n' \
+      "$TRIM_USERNAME" "$APPCLI" "$APPCLI" "$APPCLI" "$APPCLI" > "$SFD" 2>/dev/null
+    if [ -f "$SFD" ]; then
+      chmod 440 "$SFD" 2>/dev/null || true
+      if visudo -cf "$SFD" > /dev/null 2>&1; then
+        SUDOERS_OK=1
+      else
+        rm -f "$SFD" 2>/dev/null || true
+        log "WARNING: sudoers check failed for $SFD, removed it (in-app install falls back to manual mode)"
+      fi
+    fi
+  fi
+fi
+{
+  echo "APPCENTER_CLI=${APPCLI:-}"
+  echo "SUDOERS_OK=${SUDOERS_OK}"
+} > "${TRIM_PKGETC}/update.conf" 2> /dev/null
+log "update.conf: appcenter-cli=${APPCLI:-none} sudoers_ok=${SUDOERS_OK}"
+
 {
   echo "appname=${TRIM_APPNAME}"
   echo "version=${TRIM_APPVER:-unknown}"

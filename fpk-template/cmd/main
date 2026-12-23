@@ -71,6 +71,14 @@ cleanup_started() {
   rm -f "$SHIM_PID_FILE" "$HOST_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
 }
 
+ # 从 strata.env 读单个 KEY=VALUE：去注释行、空白、成对引号与 CR。
+ # 用于在默认值计算前预读存储键（storage_root 决定其余默认目录的落点）。
+ _env_get() {
+   [ -f "$ENV_FILE" ] || return 0
+   sed -n "s/^[[:space:]]*$1=//p" "$ENV_FILE" | head -n 1 | tr -d '\r' \
+     | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" -e 's/[[:space:]]*$//'
+ }
+
 setup_env() {
   # --- 数据位置：状态/缓存走应用卷，大文件走数据共享卷 ---
   local data_share="${TRIM_DATA_SHARE_PATHS%%:*}"
@@ -81,8 +89,20 @@ setup_env() {
   export HOME="${TRIM_PKGHOME}"
   export XDG_STATE_HOME="${TRIM_PKGVAR}/state"
   export XDG_CACHE_HOME="${TRIM_PKGTMP}/cache"
-  export XDG_DATA_HOME="${data_share}/strata-data"
-  export STRATA_WORKSPACE="${data_share}/workspace"
+
+  # 存储根：引擎组件（strata-data/）、工作区（workspace/）、模型（models/）的父目录。
+  # 默认数据共享卷；strata.env 的 STRATA_STORAGE_DIR 可改到大容量卷（应用内
+  # fnOS 面板可一键迁移）。默认值依赖它，所以先从 env 文件预读存储键再 mkdir。
+  local storage_root="" _data_dir="" _workspace="" _models_dir=""
+  storage_root="$(_env_get STRATA_STORAGE_DIR)"
+  _data_dir="$(_env_get STRATA_DATA_DIR)"
+  _workspace="$(_env_get STRATA_WORKSPACE)"
+  _models_dir="$(_env_get STRATA_MODELS_DIR)"
+  [ -n "$storage_root" ] || storage_root="$data_share"
+  export STRATA_STORAGE_ROOT="$storage_root"
+
+  export XDG_DATA_HOME="${_data_dir:-$storage_root/strata-data}"
+  export STRATA_WORKSPACE="${_workspace:-$storage_root/workspace}"
   mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$STRATA_WORKSPACE" \
     || return 1
 
@@ -106,8 +126,8 @@ setup_env() {
   fi
   export STRATA_APP_VERSION="${payload_ver:-${TRIM_APPVER:-dev}}"
   export STRATA_PACKAGED="1"
-  # 模型默认目录：数据共享卷（fn-strata/data/models）；strata.env 可覆盖。
-  export STRATA_MODELS_DIR="${data_share}/models"
+  # 模型默认目录：存储根下 models/（默认数据共享卷 fn-strata/data/models）；strata.env 可覆盖。
+  export STRATA_MODELS_DIR="${_models_dir:-$storage_root/models}"
   # 真实引擎模式：models/catalog 只认 STRATA_REAL_ENGINE（STRATA_PACKAGED 仅影响
   # inference 层）。不设则 host 跑演示模式——引擎目录给演示变体、横幅提示
   # "set STRATA_REAL_ENGINE=1"。NAS 真实部署必须开启。
@@ -129,7 +149,7 @@ setup_env() {
 
   # 在 Windows 编辑器里改 strata.env 容易留下 CRLF：去掉路径类变量尾部的 \r
   local _v _val
-  for _v in STRATA_MODELS_DIR STRATA_WORKSPACE STRATA_ALLOWED_HOSTS; do
+  for _v in STRATA_STORAGE_DIR STRATA_DATA_DIR STRATA_MODELS_DIR STRATA_WORKSPACE STRATA_ALLOWED_HOSTS; do
     _val="${!_v:-}"
     case "$_val" in
       *$'\r') export "$_v=${_val%$'\r'}" ;;

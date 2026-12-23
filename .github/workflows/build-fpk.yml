@@ -10,6 +10,9 @@ name: Auto build fpk (Strata latest)
 #
 # 发布物：本仓库 GitHub Release（tag fn-strata-<strata版本>-<rev>），附 fn-strata-*.fpk 与 MANIFEST.txt
 # （溯源：feed/control/node 的 SHA-256、源码 commit 等）；同时上传 Actions artifact。
+# 另附 fn-strata-update.json（应用内更新 feed：版本/下载地址/sha256/更新说明），
+# 网关 __fnos/update 路由默认读 latest/download/fn-strata-update.json（可用
+# STRATA_UPDATE_FEED 环境变量指向镜像）。
 # 需要仓库 Settings → Actions → General 允许 workflow 的权限（本文件已声明 contents: write）。
 
 on:
@@ -104,12 +107,19 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: python tools/fpk-build/verify_release.py --selftest
 
+      - name: Write release changelog
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir -p build
+          printf '%s\n' "Strata ${{ steps.target.outputs.version }} 官方源码打包；fnOS 应用内：更新检查/下载/安装、存储根目录自选与数据迁移。" > build/changelog.txt
+
       - name: Build fpk
         if: steps.check.outputs.skip != 'true'
         run: |
           python tools/fpk-build/build.py \
             --version "${{ steps.target.outputs.version }}" \
-            --rev "${{ steps.target.outputs.rev }}"
+            --rev "${{ steps.target.outputs.rev }}" \
+            --changelog build/changelog.txt
 
       - name: Smoke test (host + gateway shim)
         if: steps.check.outputs.skip != 'true'
@@ -140,9 +150,40 @@ jobs:
           NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
           校验链与构件 SHA-256 见 MANIFEST.txt。
           安装：fnOS 应用中心 → 手动安装 → 选择 fn-strata-*.fpk（第三方未签名包会有提示，属预期）。
-          应用本体更新走 fnOS 应用中心（装新 fpk）；Control/引擎更新仍由应用内官方 feed 完成。"
+          应用本体更新走 fnOS 应用中心（装新 fpk）；Control/引擎更新仍由应用内官方 feed 完成。
+          装好后可在应用右下角悬浮球里检查更新、下载并一键安装新 fpk，以及自选存储目录迁移数据。"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$FPK" build/MANIFEST.txt --clobber
           else
             gh release create "$TAG" "$FPK" build/MANIFEST.txt --title "$TITLE" --notes "$NOTES" --latest
           fi
+
+      - name: Upload in-app update feed (fn-strata-update.json)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FPKV: ${{ steps.target.outputs.fpk_version }}
+          V: ${{ steps.target.outputs.version }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          FPK=$(ls build/fn-strata-*.fpk | head -n1)
+          FNAME=$(basename "$FPK")
+          SHA=$(sha256sum "$FPK" | awk '{print $1}')
+          export FNAME SHA
+          python - <<'PY' > build/fn-strata-update.json
+          import json, os, time
+          changelog = open("build/changelog.txt", encoding="utf-8").read()
+          tag, fname = os.environ["TAG"], os.environ["FNAME"]
+          print(json.dumps({
+              "fpk_version": os.environ["FPKV"],
+              "strata_version": os.environ["V"],
+              "tag": tag,
+              "filename": fname,
+              "url": f"https://github.com/pluto097/fn-strata/releases/download/{tag}/{fname}",
+              "sha256": os.environ["SHA"],
+              "changelog": " ".join(changelog.split()),
+              "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+          }, ensure_ascii=False, indent=2))
+          PY
+          cat build/fn-strata-update.json
+          gh release upload "$TAG" build/fn-strata-update.json --clobber

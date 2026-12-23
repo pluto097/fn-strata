@@ -24,11 +24,11 @@ fnOS 框架目录（`/var/apps/fn-strata/`）与数据卷映射：
 | --- | --- | --- |
 | 框架目录 | — | `manifest`、`cmd/`、`config/`（privilege/resource）、`ICON*.PNG`、`wizard/` |
 | `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`fn-strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
-| `etc` → @appconf 卷 | `TRIM_PKGETC` | `strata.env`（用户可改）、`install-meta.conf` |
+| `etc` → @appconf 卷 | `TRIM_PKGETC` | `strata.env`（用户可改）、`install-meta.conf`、`update.conf`（appcenter-cli 路径与 sudoers 探测结果，install/upgrade 回调写；网关读取） |
 | `var` → @appdata 卷 | `TRIM_PKGVAR` | `host.log`、`host.pid`、`shim.pid`、`state/`（XDG_STATE_HOME） |
 | `home` → @apphome 卷 | `TRIM_PKGHOME` | 进程的 `HOME`：`.strata` 等（聊天记录、设置） |
 | `tmp` | `TRIM_PKGTMP` | `cache/`（XDG_CACHE_HOME） |
-| 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、`models/`（默认模型目录，STRATA_MODELS_DIR） |
+| 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、`models/`（默认模型目录，STRATA_MODELS_DIR）；存储根可被 `STRATA_STORAGE_DIR` 覆盖（应用内面板写入，v6） |
 
 > ⚠️ 注意：fpk 里 `app/` 目录的内容（`app.tgz`）安装后解到 **target 根**，不是
 > `target/app/`。`cmd/main` 等脚本中的载荷路径均为 `${TRIM_APPDEST}/fn-strata/...`。
@@ -80,8 +80,13 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
   或 Tailscale 等组网。
 - 网关入口（`/app/fn-strata`）：仅已登录 NAS 用户可访问（fnOS 网关校验会话），
   并附带 `X-Trim-Userid` 等用户头（Strata v1 未消费这些头，仅透传）。
-- 未接入 fnOS 开放 API（`api-scope`/`TRIM_API_TOKEN`）：v1 不需要文件授权接口，
-  默认模型目录为数据共享卷下的 `models/`（`STRATA_MODELS_DIR`），也可在应用内「设置 → 存储 → 模型文件夹」里改。
+- fnOS 开放 API 已接入（v6）：`config/resource` 声明 `api-scope:
+  trim.file.userAccess,trim.file.sharedAccess`；网关把 `POST /__fnos/storage` 的
+  模型目录同步 best-effort 代理到 host 的 `/api/storage/models-directory`（unix 侧
+  `POST /api/v1/trimapp`，`Bearer $TRIM_API_TOKEN`）；应用内面板的目录选择器用官方
+  SDK `@trimjs/web-app`（`pickUserFile`，构建时内置为 `app/shim/vendor/trim-sdk.js`，
+  fnOS 版本不足或 SDK 缺失时退化为手工输入路径）。默认模型目录仍为数据共享卷下的
+  `models/`（`STRATA_MODELS_DIR`），存储根可被 `STRATA_STORAGE_DIR` 覆盖。
 
 ## 6. 真机验收清单
 
@@ -108,6 +113,9 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 10. 卸载：选“删除”后数据卷无残留、无进程；选“保留”后文件仍在。
 11. `ps -u fn-strata` 确认非 root；`id fn-strata` 含 video/render；
     `$TRIM_PKGVAR/install.log` 无权限警告。
+12. **应用内面板（v6）**：悬浮球出现且可展开；「检查更新」返回 feed 版本或
+    feedError（feed 404 时不崩、可强制刷新）；存储面板目录选择器能打开（或退化为
+    手工输入），保存并重启后新根生效；迁移完成后抽查新根下模型/工作区文件齐全。
 
 ## 7. 统一网关适配器（v2 实现）
 
@@ -148,6 +156,28 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 （`"protocol": "http", "port": "8791", "url": "/"`，去掉 gateway 两字段），
 重新构建即可；shim 与 `app.sock` 保留不影响端口入口。
 
+### 7.5 应用内面板（悬浮球）与 `__fnos` 路由（v6）
+
+网关在剥前缀转发时向页面注入一个悬浮球 widget（`app/shim/widget.js`，`<script>`
+标签随注入适配器一起下发），提供两块能力，全部走网关前缀、继承 NAS 登录态校验：
+
+- **更新检查 / 下载 / 安装**：`GET /__fnos/update` 读本仓库 GitHub Release feed
+  （默认 `https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`，
+  6 小时缓存，`force=1` 立即刷新；`STRATA_UPDATE_FEED` 环境变量可指向自建镜像）；
+  `POST /__fnos/update/download` 流式下载到 `$TRIM_PKGTMP/fnos/update-cache/` 并计算
+  SHA-256（`.part` 落盘完成后改名）；`POST /__fnos/update/install` 校验 sha256 后
+  `sudo -n appcenter-cli install-fpk`（detached，立即返回 installing；sudoers 在
+  install/upgrade 回调预配，见 §9.6），不可用时返回手动安装指引。状态与日志：
+  `update-state.json` / `update.log`。
+- **存储根目录与迁移**：`GET /__fnos/storage` 返回当前存储根 / 数据 / 工作区 /
+  模型目录及覆盖状态；`POST /__fnos/storage` 把 `STRATA_STORAGE_DIR` /
+  `STRATA_DATA_DIR` / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR` 写入 `strata.env`
+  （逐行原子重写），best-effort 同步 host 的模型目录注册，可选触发应用重启；
+  `POST /__fnos/storage/migrate` 把旧存储根下 `strata-data` / `workspace` / `models`
+  迁到新根（同卷 `rename`、跨卷复制 + 大小校验后删源），进度见 `migrate-state.json`。
+- `GET /__fnos/widget.js`（面板脚本）、`GET /__fnos/sdk.js`（目录选择 SDK 包成
+  经典脚本，未内置时返回 404 JSON）。
+
 ## 8. 端口变更
 
 当前固定 8791。变更方法：`fpk-template/manifest` 的 `service_port` 修改后
@@ -179,14 +209,21 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   - 目录需存在且应用用户（`fn-strata`）可写；数据卷之外的目录请先在 fnOS「应用设置 → 授权目录」授予 ACL。
   - **不移动已有模型文件**：请把旧模型移到新目录，或选空目录后重新下载。
 - v3 曾加过 fnOS `wizard/config` 的「模型存储目录」字段与右下角「飞牛应用设置」按钮（@trimjs/web-app SDK、
-  `micro_app=true`）——v4 已全部移除，改回应用内设置。
+  `micro_app=true`）——v4 已全部移除，改回应用内设置；v6（0.2.35-9）重新引入该 SDK 作为
+  应用内悬浮球存储面板的目录选择器（见 §7.5），`micro_app=true` 也回到 manifest。
+- v6 存储根：`STRATA_STORAGE_DIR` 一次覆盖数据共享卷根（`cmd/main` 的存储根默认即数据
+  共享卷，导出 `STRATA_STORAGE_ROOT` + XDG_DATA_HOME/`STRATA_WORKSPACE`/`STRATA_MODELS_DIR`）；
+  `STRATA_DATA_DIR` / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR` 可分别覆盖各自子目录；
+  应用内面板可一键把旧根的 `strata-data`/`workspace`/`models` 迁到新根。
 
 ### 9.3 「有可用更新」提示点过没反应
 
 - 原因：此前 `STRATA_APP_VERSION` = fpk 版本 `0.2.35-N`。Control 的 `app_version_key()` 把带 `-` 的当预发布（键值 < 正式版 `0.2.35`）→ feed 的 app 版本永远"更新"；
   而 fpk 里没有 Tauri shell 更新桥（`appUpdater=null`），点更新只会更新 Control/引擎，装不了 app → 提示永远在。
 - 修复：`cmd/main` 的 `STRATA_APP_VERSION` 改取 `PAYLOAD-VERSION` 的 `strata_version`（0.2.35）→ 状态 current，提示消失。
-- **应用本体更新走 fnOS 应用中心（安装新 fpk）**；上游发新版而 fpk 未更新时 app 提示可能再现（点了只更新 Control/引擎），发布新 fpk 即可消除。
+- **应用本体更新走 fnOS 应用中心（安装新 fpk）或应用内悬浮球「检查更新」**（v6：读本仓库
+  GitHub Release feed，SHA-256 校验后下载新 fpk 并一键安装，见 §7.5/§12）；上游发新版而
+  fpk 未更新时 app 提示可能再现（点了只更新 Control/引擎），发布新 fpk 即可消除。
 
 ### 9.4 UI 图标不显示 / 按钮排版错乱
 
@@ -198,6 +235,14 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 
 - 来源：官方 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512×512 RGBA 圆角透明底；sha256 3b26050b…）。
 - Pillow LANCZOS 生成 `ICON.PNG`（64×64，规范要求；旧模板是 512）、`ICON_256.PNG`（256×256）、`app/ui/images/icon_64.png`、`icon_256.png`。
+
+### 9.6 应用内更新安装的 sudoers（v6）
+
+- `install_callback` / `upgrade_callback` 探测 `appcenter-cli` 后写
+  `/etc/sudoers.d/90-fn-strata-appcenter`：包用户可 `sudo -n` 免密执行
+  `appcenter-cli install-fpk|stop|start|restart fn-strata`；探测结果与 cli 路径写入
+  `$TRIM_PKGETC/update.conf`（网关读取）。
+- sudoers 写失败（如非 root 安装）时应用内安装退化为返回手动安装指引，不崩。
 
 ## 10. v5 (0.2.35-7) 修复：`STRATA_APP_VERSION` 末尾的 `\r`
 
@@ -228,3 +273,21 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
     加载时可能仍从云端下载——不想下就在 Models 页把 Drafting/图片等关掉，或选不含它们的加载方式。
 - **仍出现「加载即从云端下载」且不明原因**：记下下载列表里的**文件名/大小**与当时的操作路径
   （Use model files → Start？普通 Load？），据此判断是 Missing 必需件还是可选件。
+
+## 12. v6（0.2.35-9）：应用内更新与存储迁移
+
+- **更新 feed**：workflow 每次 Release 随 fpk 上传 `fn-strata-update.json`
+  （`{fpk_version, strata_version, tag, filename, url, sha256, changelog, published_at}`）；
+  网关默认读 `releases/latest/download/fn-strata-update.json`（6h 缓存），
+  `STRATA_UPDATE_FEED` 环境变量可指向镜像；`changelog` 与 manifest 的 `changelog=`
+  同源（构建时 `--changelog` 注入，压成一行）。
+- **更新链**：检查（feed 比对 fpk 版本）→ 下载（流式 + SHA-256 + `.part` 改名 +
+  状态文件）→ 安装（`sudo -n appcenter-cli install-fpk`，detached；sha256 不符拒装）
+  → fnOS 升级回调接管。feed 不可达时面板显示 feedError，不阻断其他功能。
+- **存储迁移**：`cmd/main` 存储根取 `STRATA_STORAGE_DIR`（默认数据共享卷），导出
+  `STRATA_STORAGE_ROOT` + XDG_DATA_HOME / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR`；
+  迁移移动 `strata-data` / `workspace` / `models` 三个子目录（同卷 rename、跨卷
+  复制 + 校验 + 删源，状态文件记进度可重试）。
+- **SDK 与 manifest**：构建时 `npm pack @trimjs/web-app@0.7.0` 内置
+  `dist/index.cjs` 为 `app/shim/vendor/trim-sdk.js`（失败仅警告不阻断）；
+  `manifest` 加 `micro_app=true` 与 `changelog=`（build.py `--changelog` 注入）。

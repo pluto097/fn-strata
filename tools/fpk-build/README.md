@@ -21,6 +21,9 @@ python tools/fpk-build/build.py --stage fetch --stage verify
 # 本地冒烟测试：起 App Host + 网关 shim 并探测（需真实载荷）
 python tools/fpk-build/build.py --smoke
 
+# 注入 manifest changelog（压成一行；workflow 自动生成一行传它）
+python tools/fpk-build/build.py --changelog build/changelog.txt
+
 # 模板与打包环节的冒烟测试（假载荷，跳过 UI 构建）
 python tools/fpk-build/build.py --stub-payload
 
@@ -38,7 +41,7 @@ python tools/fpk-build/verify_release.py --selftest
 | fetch | git 稀疏克隆 Strata 源码（tag 钉定）；下载 Control tar.gz、nodejs.org Node、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
 | verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对） | 任意 |
 | build-ui | `npm ci`（lock 未变时跳过）+ `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
-| assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；写版本与溯源 | 任意（图标需 Pillow） |
+| assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；`npm pack @trimjs/web-app` 内置目录选择 SDK 为 `app/shim/vendor/trim-sdk.js`（失败仅警告）；`--changelog` 注入 manifest `changelog=`；写版本与溯源 | 任意（图标需 Pillow；SDK 需 npm） |
 | pack | 调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；按“本次新建/改写”认领产物 | 任意（fnpack 有 Windows/Linux/macOS 版） |
 | smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
 
@@ -66,7 +69,7 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 产物 `fn-strata-<ver>.fpk`）；`cmd/main` 的 `STRATA_APP_VERSION` 取 `PAYLOAD-VERSION` 的所 `strata_version`
 （不能用 fpk 修订号 `0.2.35-N`：Control 的 `app_version_key` 会当预发布 < 正式版 0.2.35 → 恒提示有更新，而 fpk 无 Tauri shell
 更新桥 → 点了没反应）；默认 `STRATA_MODELS_DIR=${data_share}/models`；模型目录在应用内「设置 → 存储 →
-模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK）。
+ 模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK；v6 重新引入该 SDK 作为应用内悬浮球面板的目录选择器，见下）。
 详见 `docs/fnos-integration.md` §9。
 
 **v5 (0.2.35-7) 要点**：`PAYLOAD-VERSION` / `manifest` / `MANIFEST.txt` 改用 `_write_lf`
@@ -74,6 +77,15 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 `PAYLOAD-VERSION` 无 `\r`；`cmd/main` 解析 `strata_version` 时 `tr -d '\r'` 并校验
 `x.y.z`。曾因 `STRATA_APP_VERSION="0.2.35\r"` 让 Control 的 `app_version_key()` 抛
 FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检查更新失败。
+
+**v6 (0.2.35-9) 要点**：应用内悬浮球面板（网关 `__fnos` 路由：更新检查/下载/安装、
+存储根目录自选与迁移、目录选择 SDK `@trimjs/web-app@0.7.0` 内置为
+`app/shim/vendor/trim-sdk.js`，失败仅警告）；`cmd/main` 存储根取 `STRATA_STORAGE_DIR`
+（默认数据共享卷），导出 `STRATA_STORAGE_ROOT`/XDG_DATA_HOME/`STRATA_WORKSPACE`/
+`STRATA_MODELS_DIR`；`install_callback`/`upgrade_callback` 写 sudoers
+（`/etc/sudoers.d/90-fn-strata-appcenter`）+ `$TRIM_PKGETC/update.conf`；manifest
+`micro_app=true` + `changelog=`（`--changelog` 注入）；workflow 随 Release 追加上传
+应用内更新 feed `fn-strata-update.json`。详见 `docs/fnos-integration.md` §7.5/§12。
 
 ## 历史说明
 

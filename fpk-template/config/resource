@@ -1,9 +1,1 @@
-{
-  "data-share": {
-    "shares": [
-      {
-        "name": "fn-strata/data"
-      }
-    ]
-  }
-}
+{"data-share":{"shares":[{"name":"fn-strata/data"}]},"api-scope":["trim.file.userAccess","trim.file.sharedAccess"]}
