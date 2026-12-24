@@ -161,7 +161,7 @@ jobs:
           应用本体更新走 fnOS 应用中心（装新 fpk），或装好后在应用侧栏「更多」菜单 →「检查应用更新…」里
           检查更新、下载安装包（首次下载提示选保存目录，之后沿用，可在「存储位置」里改），
           再到 fnOS 应用中心 → 手动安装 选择该文件；同一菜单的「存储位置…」还可自选存储目录并迁移数据。
-          更新面板另有「前往 Releases」按钮；更新源可改镜像站链接（默认 github.com）；原应用「设置 → 关于 → 更新」区块已隐藏。"
+          更新面板另有「前往 Releases」按钮；更新源可改镜像站链接（默认 github.com）；v9 起原应用「设置 → 关于 → 更新」面板已还原。"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$FPK" build/MANIFEST.txt --clobber
           else

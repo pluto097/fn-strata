@@ -890,25 +890,6 @@ const server = http.createServer((req, res) => {
       return;
     }
     const stripped = stripPrefix(pathname);
-    // 屏蔽官方自更新检查：fnOS 包的更新只走自家 __fnos 更新源（「更多」菜单 →
-    // 检查应用更新）。原「设置 → 关于 → 更新」的检查在这里直接应答成「最新」，
-    // 不转发 host、不联系上游 feed（对应 UI 也已由 widget 隐藏）。
-    if (req.method === 'GET' && (stripped === null ? pathname : stripped) === '/api/updates/check') {
-      json(res, 200, {
-        checkedAt: new Date().toISOString(),
-        strata: {
-          installedVersion: process.env.TRIM_APPVER || null,
-          status: 'current', canInstall: false,
-          message: 'Updates are handled by the fnOS app (More → Check for app updates).',
-        },
-        engine: {
-          installedVersion: null, status: 'unavailable', canInstall: false,
-          message: 'Engine updates are handled together with the fnOS app.',
-        },
-        fnos: true,
-      });
-      return;
-    }
     // 网关只会转发前缀下的请求；本地 TCP 模式下允许无前缀直达（便于调试）。
     const targetPath = stripped === null ? req.url : stripped + search;
 

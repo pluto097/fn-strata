@@ -90,14 +90,15 @@ python tools/fpk-build/build.py --smoke
   旧版 0.2.40-1 面板的「安装更新」（`appcenter-cli`，`POST /__fnos/update/install`）
   保留作升级过渡（legacy，新面板不调用）；细节见
   [docs/fnos-integration.md](fnos-integration.md) §7.5/§14。
-- 原应用「设置 → 关于 → 更新」区块在网关入口下已被隐藏（`/api/updates/check`
-  由网关直接应答 `current`），应用更新只走本 feed。
+- v7 曾隐藏原应用「设置 → 关于 → 更新」区块并让网关直接应答 `/api/updates/check`；
+  **v9 已还原**官方更新面板与真实检查（官方更新走 Control 的官方 feed）。本 feed
+  只负责 fnOS 包（fpk）的更新。
 
 ## 哪些更新不需要重打包
 
 | 变化 | 是否需要重打包 fpk |
 | --- | --- |
-| 引擎更新（cuda/hip/sycl 组件） | **否**（官方 feed，Ed25519 签名）；v7 起设置里的官方更新入口已隐藏，随新版 fpk/重装获取 |
+| 引擎更新（cuda/hip/sycl 组件） | **否**：应用运行时经官方 feed（Ed25519 签名）在「设置 → 关于 → 更新」面板更新（v9 已还原该面板） |
 | 模型更新/新模型 | 否：UI 内下载 |
 | Control/Terminal 更新 | 通常否（随包 control 走）；大版本变化时重打包以带入新 control |
 | Strata 新版本（App Host/UI/Node） | **是**：重打包（UI 自动源码重建） |

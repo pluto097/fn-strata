@@ -8,8 +8,8 @@
  *     可在面板里改「更新源」（镜像站，默认 github.com）。
  *   - 存储位置：查看/修改存储根、数据、工作区、模型目录（fnOS SDK 目录选择器，
  *     不可用时退化为手工输入绝对路径）；换存储根后一键迁移旧数据并重启。
- *   - 原应用的「设置 → 关于 → 更新」区块与侧栏更新按钮被隐藏（应用更新只走这里）；
- *     入口挂在官方「更多」菜单，不再有右下角悬浮球。
+ *   - 入口挂在官方「更多」菜单，不再有右下角悬浮球。v9 起官方「设置 → 关于 → 更新」
+ *     面板（含自动检查、侧栏更新按钮）已还原，与本面板并存。
  *
  * 服务端路由见 gateway.mjs 的 __fnos 一节。零依赖：fetch + DOM。
  */
@@ -64,7 +64,6 @@
 
   // --- 样式 ---
   var CSS = [
-    '.fnos-legacy-hidden{display:none!important}',
     '#fw-overlay{position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.45);',
     'display:none;align-items:center;justify-content:center;padding:16px}',
     '#fw-overlay.open{display:flex}',
@@ -107,29 +106,8 @@
   st.textContent = CSS;
   document.head.appendChild(st);
 
-  // ================= 屏蔽原应用更新 UI + 「更多」菜单注入 =================
-  // 官方「设置 → 关于 → 更新」整块：含 .settings-versions（Strata/Engine 版本行 +
-  // 检查更新按钮）、自动检查开关、Installed engines/Diagnostics。只加 class，不改源码。
-  function hideLegacyUpdates() {
-    var secs = document.querySelectorAll('section.settings-section');
-    for (var i = 0; i < secs.length; i++) {
-      if (secs[i].querySelector('.settings-versions')) secs[i].classList.add('fnos-legacy-hidden');
-    }
-    var btns = document.querySelectorAll('.nav-update-btn');
-    for (var j = 0; j < btns.length; j++) btns[j].classList.add('fnos-legacy-hidden');
-    // 设置搜索的匹配 field 里也可能出现「自动检查更新」开关：label 与开关 aria-label 同源
-    var fields = document.querySelectorAll('.field');
-    for (var k = 0; k < fields.length; k++) {
-      var lbl = fields[k].querySelector('.field__label');
-      var sw = fields[k].querySelector('[role="switch"][aria-label]');
-      if (!lbl || !sw) continue;
-      var t = (lbl.textContent || '').trim();
-      if (t && t === sw.getAttribute('aria-label') &&
-          /update|更新|aktualis|mise|actualiz|обнов|atualiz|업데이트|עדכון|アプデ/i.test(t)) {
-        fields[k].classList.add('fnos-legacy-hidden');
-      }
-    }
-  }
+  // ================= 「更多」菜单注入 =================
+  // v9：官方「设置 → 关于 → 更新」面板已还原（不再隐藏 UI、不再清 update-check 缓存）。
 
   function menuIcon(inner) {
     var s = document.createElement('span');
@@ -195,11 +173,8 @@
   function scheduleDomWork() {
     if (domWorkScheduled) return;
     domWorkScheduled = true;
-    setTimeout(function () { domWorkScheduled = false; hideLegacyUpdates(); injectMenuItems(); }, 0);
+    setTimeout(function () { domWorkScheduled = false; injectMenuItems(); }, 0);
   }
-
-  // 旧版缓存里可能有「Update available」结果：清掉（原更新检查已被网关屏蔽）。
-  try { localStorage.removeItem('strata.update-check.v1'); } catch (e) { /* ignore */ }
 
   // ================= 对话框外壳 =================
   var overlay = el('div', { id: 'fw-overlay' });
@@ -641,7 +616,6 @@
 
   // --- 启动：DOM 观察（隐藏原更新 UI / 注入「更多」菜单项）---
   function startDomWork() {
-    hideLegacyUpdates();
     injectMenuItems();
     var mo = new MutationObserver(scheduleDomWork);
     mo.observe(document.body, { childList: true, subtree: true });

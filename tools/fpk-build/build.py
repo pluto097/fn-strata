@@ -1279,23 +1279,6 @@ def stage_smoke(ctx: dict) -> None:
                         failures.append("__fnos/update payload missing source/defaultFeedUrl")
                     log(f"  GET __fnos/update -> 200 (latest={jd.get('latest')}, "
                         f"feedError={jd.get('feedError')})")
-                # --- 屏蔽原更新检查：网关直接应答 current（不联系上游 feed）---
-                st, b = _raw("GET", GATEWAY_PREFIX + "/api/updates/check")
-                if st != 200:
-                    failures.append(f"GET /api/updates/check via shim -> {st}")
-                else:
-                    try:
-                        cj = json.loads(b)
-                    except ValueError:
-                        cj = {}
-                    if (cj.get("fnos") is not True
-                            or (cj.get("strata") or {}).get("status") != "current"
-                            or not cj.get("checkedAt")
-                            or not (cj.get("engine") or {}).get("status")):
-                        failures.append("gateway did not mask /api/updates/check: " + b[:200])
-                    else:
-                        log("  GET /api/updates/check -> gateway-masked current OK")
-
                 # --- 自定义更新源：非法拒绝 / 镜像 / 恢复默认 ---
                 def _post_json(path, obj):
                     return _raw("POST", path,
@@ -1411,6 +1394,8 @@ def stage_smoke(ctx: dict) -> None:
                 st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/widget.js")
                 if st != 200 or "data-fnos-menu-item" not in b or "nav__more" not in b:
                     failures.append(f"GET __fnos/widget.js -> {st} (widget missing menu integration?)")
+                elif "fnos-legacy-hidden" in b:
+                    failures.append("widget still hides the official Update panel (v9 restore incomplete)")
                 else:
                     log("  GET __fnos/widget.js -> 200 OK")
                 st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/sdk.js")

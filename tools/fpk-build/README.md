@@ -92,7 +92,7 @@ FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检�
 skip」永远不会补）；pins 改 `rev_for=0.2.40, rev=1` 重新发布 0.2.40-1，workflow 的 skip
 现在要求 assets 里有 feed，缺失会重建自愈。隐藏原应用更新 UI：网关对
 `GET /api/updates/check` 直接应答 current（`fnos:true`），widget 隐藏「设置 → 关于 →
-更新」区块与 `.nav-update-btn` 并清旧缓存。删掉右下角 fn 悬浮球 → MutationObserver 在
+更新」区块与 `.nav-update-btn` 并清旧缓存（该屏蔽已在 v9 还原）。删掉右下角 fn 悬浮球 → MutationObserver 在
 官方「更多」菜单（FloatingMenu）里注入「检查应用更新…」「存储位置…」两项，打开居中
 对话框。更新源可改：默认 `https://github.com`，`POST /__fnos/update/source` 写
 `$TRIM_PKGETC/update-source.json`（base 或完整 feed URL）；env 改名
@@ -110,6 +110,12 @@ legacy）。下载目录 `$TRIM_PKGETC/update-download.json` + `POST /__fnos/upd
 目录（`path.basename`），state 增 `dir`；`GET update` 增 `releasesUrl`（base 型镜像 →
 `<base>/pluto097/fn-strata/releases`）供「前往 Releases」按钮；`checkDir` 改
 `path.isAbsolute`。smoke 增 restart-only 200、downloadDir、releasesUrl、legacy install。详见 `docs/fnos-integration.md` §14。
+
+**v9 (0.2.40-3) 要点**：还原「设置 → 关于 → 更新」官方更新面板——widget 删除
+`hideLegacyUpdates()` / `.fnos-legacy-hidden` CSS / 两处调用 / 清 update-check 缓存；
+gateway 删除 `/api/updates/check` 拦截块（恢复前缀透明转发 host → Control 官方检查）；
+smoke 删除 masked 断言、加 `fnos-legacy-hidden` 不存在断言。我们自己的「更多」菜单
+更新面板与 `__fnos` 路由不变。详见 `docs/fnos-integration.md` §15。
 
 ## 历史说明
 

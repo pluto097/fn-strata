@@ -188,11 +188,11 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
   会换成镜像前缀。部署级可用 `STRATA_FNOS_UPDATE_FEED` 覆盖（优先级：UI 设置 →
   该 env → 默认）。**别用 `STRATA_UPDATE_FEED`**：上游 host 的 Control 运行时把它
   当官方 Control/引擎 feed 的 `--feed`，会互相污染。
-- **屏蔽官方更新入口**：网关对 `GET /api/updates/check` 直接作答（`status: current`，
-  带 `fnos:true` 标记），不转发 host、不联系上游 feed；widget 用 class 隐藏
-  「设置 → 关于」的整个「更新」区块（Strata/Engine 版本行、检查更新按钮、自动检查
-  开关、Installed engines/Diagnostics）和侧栏 `.nav-update-btn`，并清
-  `localStorage['strata.update-check.v1']`。仅网关入口生效（8791 端口直连保持官方原样）。
+- **官方更新面板（v9 还原）**：v7 曾用网关直接应答 `GET /api/updates/check`
+  （`current` + `fnos:true`）并让 widget 用 class 隐藏「设置 → 关于 → 更新」区块、
+  侧栏 `.nav-update-btn`、清 `localStorage['strata.update-check.v1']`；**v9 已全部撤掉**：
+  `/api/updates/check` 正常转发 host（Control 官方检查），官方更新面板、自动检查开关、
+  Installed engines/Diagnostics 与侧栏更新按钮都按上游原样显示。8791 端口直连本来就是官方原样。
 - **存储根目录与迁移**：`GET /__fnos/storage` 返回当前存储根 / 数据 / 工作区 /
   模型目录及覆盖状态；`POST /__fnos/storage` 把 `STRATA_STORAGE_DIR` /
   `STRATA_DATA_DIR` / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR` 写入 `strata.env`
@@ -250,8 +250,8 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 - 修复：`cmd/main` 的 `STRATA_APP_VERSION` 改取 `PAYLOAD-VERSION` 的 `strata_version`（0.2.35）→ 状态 current，提示消失。
 - **应用本体更新走 fnOS 应用中心（安装新 fpk）或侧栏「更多」→「检查应用更新…」**
   （读本仓库 Release feed，SHA-256 校验后下载安装包；v8 起下载完到 fnOS 应用中心 →
-  手动安装 选择该文件，见 §7.5/§14）；v7 起原「设置 → 关于 → 更新」区块与侧栏更新
-  按钮已隐藏，`/api/updates/check` 由网关屏蔽，官方提示不会再出现。
+  手动安装 选择该文件，见 §7.5/§14）；v7 曾隐藏原「设置 → 关于 → 更新」区块与侧栏
+  更新按钮并屏蔽 `/api/updates/check`，**v9 已还原**官方更新面板与真实检查。
 
 ### 9.4 UI 图标不显示 / 按钮排版错乱
 
@@ -345,6 +345,7 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   点击后打开居中对话框；存储面板的 SDK 目录选择器不变。
 - **屏蔽原更新**：网关拦截 `GET /api/updates/check` 返回 `current`（`fnos:true`）；
   widget 隐藏「设置 → 关于 → 更新」整块与 `.nav-update-btn`，清旧检查缓存。
+  （v9 已还原这些屏蔽，见 §15。）
 - **未做**：「feed 404 时改从 GitHub API 拼一个 feed」的兜底——会把未含 v7 的旧 fpk
   当更新推给用户；feed 与 fpk 必须同一次构建产出。
 
@@ -372,3 +373,22 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   路由未删），升级到 0.2.40-2 后才是新界面。
 - **smoke**：`POST storage {restart:true}` 200、downloadDir 默认空 / 下载 409
   `no_download_dir` / 设置与清空 / 相对路径 400 / `releasesUrl` / legacy install 可达。
+
+## 15. v9（0.2.40-3）：还原「设置 → 关于 → 更新」官方更新面板
+
+- **撤掉 v7 的屏蔽**：
+  - `widget.js` 删除 `hideLegacyUpdates()`（给含 `.settings-versions` 的
+    `section.settings-section`、`.nav-update-btn`、设置搜索的自动检查 field 加
+    `fnos-legacy-hidden` class 的逻辑）、`.fnos-legacy-hidden` CSS、两处调用，
+    以及启动时清 `localStorage['strata.update-check.v1']` 的那行；
+    只保留 MutationObserver 注入「更多」菜单两项。
+  - `gateway.mjs` 删除 `GET /api/updates/check` 的拦截块（不再返回伪造的
+    `current`/`fnos:true`）→ 该请求按普通前缀剥离路径转发 host，host 调 Control 的
+    官方更新检查（`checkComponentUpdates` → `control.updateCheck`）。
+- **结果**：设置 → 关于 → 更新 的 Strata/Engine 版本行、「检查更新」按钮、
+  「自动检查更新」开关、Installed engines/Diagnostics 重新显示；侧栏更新按钮也回来。
+  我们自己的「更多」菜单更新面板（检查 / 下载安装包 / 下载目录 / Releases 按钮）
+  与 `__fnos/*` 路由不变，两套并存。
+- **smoke**：删掉 masked `/api/updates/check` 断言；widget 断言新增
+  `fnos-legacy-hidden` 不存在（防还原不全）。
+- **发布**：pins rev 3 → `0.2.40-3`。
