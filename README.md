@@ -23,10 +23,12 @@
   断点续传 + 完整性校验，全部走官方更新链（feed 签名校验）。
 - **fnOS 生命周期**：安装 / 启动 / 停止 / 状态 / 升级 / 卸载（卸载时可选
   保留或删除模型数据）。
-- **应用内更新面板**：右下角悬浮球 → 检查本仓库 GitHub Release 的更新 feed
-  （`fn-strata-update.json`），SHA-256 校验后下载新 fpk 并一键安装（安装时已
-  预配 appcenter-cli 免密 sudoers）；sudoers 不可用时给出手动安装指引。
-- **存储根目录自选与数据迁移**：应用内面板用 fnOS 目录选择器（随包官方
+- **应用内更新面板**：侧栏「更多」菜单 →「检查应用更新…」→ 检查本仓库 Release
+  的更新 feed（`fn-strata-update.json`），SHA-256 校验后下载新 fpk 并一键安装
+  （安装时已预配 appcenter-cli 免密 sudoers）；sudoers 不可用时给出手动安装指引。
+  更新源可改为镜像站链接（默认 github.com）。原应用的「设置 → 关于 → 更新」区块
+  与侧栏更新按钮已隐藏（官方更新检查由网关屏蔽）。
+- **存储根目录自选与数据迁移**：侧栏「更多」→「存储位置…」用 fnOS 目录选择器（随包官方
   SDK，不可用时退化为手工输入）选存储根 / 数据 / 工作区 / 模型目录，写入
   `strata.env` 重启生效；可一键把现有 `strata-data`/`workspace`/`models` 迁到
   新根（同卷 rename、跨卷复制 + 校验后删源）。
@@ -180,10 +182,12 @@ feed/签名/校验和/图标等 meta 按 Strata 版本分目录缓存，新版�
   [docs/fnos-integration.md](docs/fnos-integration.md) §9.1。
 - **界面图标不显示 / 按钮排版错乱**：v3 已修复（把源码硬编码的根绝对资源路径在构建时
   相对化）；请安装 0.2.35-5 或更新。
-- **「有可用更新」点了没反应**：v3 已修复（`STRATA_APP_VERSION` 改为官方版本号 0.2.35，
-  Control 不再误判预发布）。**应用本体更新**：fnOS 应用中心，或应用内右下角悬浮球
-  「检查更新」——读本仓库 GitHub Release feed，SHA-256 校验后下载新 fpk 并一键安装；
-  设置里的更新按钮只用于官方 Control/引擎更新。
+- **「有可用更新」点了没反应 / 官方「检查更新」**：v3 已修复版本误判；v7 起
+  「设置 → 关于 → 更新」整块与侧栏更新按钮在网关入口下已隐藏、`/api/updates/check`
+  由网关屏蔽。**应用本体更新**：fnOS 应用中心，或侧栏「更多」→「检查应用更新…」——
+  读本仓库 Release feed，SHA-256 校验后下载新 fpk 并一键安装；更新源可改镜像站链接
+  （默认 github.com）。若「检查更新」报 feed HTTP 404：通常是该 Release 缺少
+  `fn-strata-update.json` 资产（v7 已重建 0.2.40-1 修复，且 workflow 缺 feed 会自愈）。
 - **首启「无法读取下载列表」/ 检查更新失败，报 `'0.2.35\r' is not a version number…`**：
   根因是 Windows 上写的 `PAYLOAD-VERSION` 带了 CRLF，`STRATA_APP_VERSION` 末尾混入 `\r`。
   v5（0.2.35-7）已修（LF 写入 + 解析时 strip），装新包即可。

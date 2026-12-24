@@ -69,7 +69,7 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 产物 `fn-strata-<ver>.fpk`）；`cmd/main` 的 `STRATA_APP_VERSION` 取 `PAYLOAD-VERSION` 的所 `strata_version`
 （不能用 fpk 修订号 `0.2.35-N`：Control 的 `app_version_key` 会当预发布 < 正式版 0.2.35 → 恒提示有更新，而 fpk 无 Tauri shell
 更新桥 → 点了没反应）；默认 `STRATA_MODELS_DIR=${data_share}/models`；模型目录在应用内「设置 → 存储 →
- 模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK；v6 重新引入该 SDK 作为应用内悬浮球面板的目录选择器，见下）。
+ 模型文件夹」修改（v4 已移除 v3 的 fnOS `wizard/config` 字段与「飞牛应用设置」按钮 / @trimjs/web-app SDK；v6 重新引入该 SDK 作为应用内面板的目录选择器，v7 起入口在「更多 → 存储位置…」）。
 详见 `docs/fnos-integration.md` §9。
 
 **v5 (0.2.35-7) 要点**：`PAYLOAD-VERSION` / `manifest` / `MANIFEST.txt` 改用 `_write_lf`
@@ -78,7 +78,7 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 `x.y.z`。曾因 `STRATA_APP_VERSION="0.2.35\r"` 让 Control 的 `app_version_key()` 抛
 FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检查更新失败。
 
-**v6 (0.2.35-9) 要点**：应用内悬浮球面板（网关 `__fnos` 路由：更新检查/下载/安装、
+**v6 (0.2.35-9) 要点**：应用内面板（网关 `__fnos` 路由：更新检查/下载/安装、
 存储根目录自选与迁移、目录选择 SDK `@trimjs/web-app@0.7.0` 内置为
 `app/shim/vendor/trim-sdk.js`，失败仅警告）；`cmd/main` 存储根取 `STRATA_STORAGE_DIR`
 （默认数据共享卷），导出 `STRATA_STORAGE_ROOT`/XDG_DATA_HOME/`STRATA_WORKSPACE`/
@@ -86,6 +86,19 @@ FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检�
 （`/etc/sudoers.d/90-fn-strata-appcenter`）+ `$TRIM_PKGETC/update.conf`；manifest
 `micro_app=true` + `changelog=`（`--changelog` 注入）；workflow 随 Release 追加上传
 应用内更新 feed `fn-strata-update.json`。详见 `docs/fnos-integration.md` §7.5/§12。
+
+**v7 (0.2.40-1) 要点**：修复更新 feed 404——0.2.36–0.2.40 的 release 都缺
+`fn-strata-update.json`（workflow 的 feed 步骤只在 v6 之后才有，而旧「release 已存在就
+skip」永远不会补）；pins 改 `rev_for=0.2.40, rev=1` 重新发布 0.2.40-1，workflow 的 skip
+现在要求 assets 里有 feed，缺失会重建自愈。隐藏原应用更新 UI：网关对
+`GET /api/updates/check` 直接应答 current（`fnos:true`），widget 隐藏「设置 → 关于 →
+更新」区块与 `.nav-update-btn` 并清旧缓存。删掉右下角 fn 悬浮球 → MutationObserver 在
+官方「更多」菜单（FloatingMenu）里注入「检查应用更新…」「存储位置…」两项，打开居中
+对话框。更新源可改：默认 `https://github.com`，`POST /__fnos/update/source` 写
+`$TRIM_PKGETC/update-source.json`（base 或完整 feed URL）；env 改名
+`STRATA_FNOS_UPDATE_FEED`（避免与上游 Control 的 `STRATA_UPDATE_FEED` 撞名），base
+模式下 feed 下载地址按镜像改写。smoke 新增：屏蔽 check、source roundtrip、widget 菜单
+标记，并隔离 `TRIM_PKGETC/VAR/TMP`。详见 `docs/fnos-integration.md` §13。
 
 ## 历史说明
 

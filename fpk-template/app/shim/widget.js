@@ -1,11 +1,14 @@
-/* Strata for fnOS — 应用内面板（右下角悬浮按钮）
+/* Strata for fnOS — 应用内面板（并入官方侧栏「更多」菜单的对话框）
  *
  * 由 gateway shim 注入官方 UI（gateway.mjs 的 ADAPTER/WIDGET_TAG），仅网关入口
  * （/app/fn-strata）可见；8791 端口入口没有。功能：
- *   - 应用更新：检查 GitHub Releases feed → 下载 fpk（进度条）→ sha256 校验 →
- *     appcenter-cli 一键安装（sudoers 免密），否则给手动安装说明。
+ *   - 应用更新：检查本仓库 GitHub Release feed → 下载 fpk（进度条）→ sha256 校验 →
+ *     appcenter-cli 一键安装（sudoers 免密），否则给手动安装说明；可在面板里改
+ *     「更新源」（镜像站，默认 github.com）。
  *   - 存储位置：查看/修改存储根、数据、工作区、模型目录（fnOS SDK 目录选择器，
  *     不可用时退化为手工输入绝对路径）；换存储根后一键迁移旧数据并重启。
+ *   - 原应用的「设置 → 关于 → 更新」区块与侧栏更新按钮被隐藏（应用更新只走这里）；
+ *     入口挂在官方「更多」菜单，不再有右下角悬浮球。
  *
  * 服务端路由见 gateway.mjs 的 __fnos 一节。零依赖：fetch + DOM。
  */
@@ -45,7 +48,7 @@
     return n;
   }
   function btn(label, cls, onclick) {
-    var b = el('button', { class: 'fw-b' + (cls ? ' ' + cls : ''), text: label });
+    var b = el('button', { type: 'button', class: 'fw-b' + (cls ? ' ' + cls : ''), text: label });
     b.addEventListener('click', onclick);
     return b;
   }
@@ -60,19 +63,19 @@
 
   // --- 样式 ---
   var CSS = [
-    '#fw-btn{position:fixed;right:18px;bottom:18px;z-index:2147483000;width:44px;height:44px;',
-    'border-radius:50%;border:1px solid #3a3d44;background:#23262b;color:#8ab4f8;',
-    'font:600 14px/1 system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.45)}',
-    '#fw-btn:hover{background:#2b2f36}',
-    '#fw-panel{position:fixed;right:18px;bottom:70px;z-index:2147483000;width:360px;',
-    'max-height:min(72vh,640px);overflow:auto;background:#23262b;color:#e8eaed;',
-    'border:1px solid #3a3d44;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.5);',
-    'font:13px/1.55 system-ui,sans-serif;padding:14px;display:none}',
+    '.fnos-legacy-hidden{display:none!important}',
+    '#fw-overlay{position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.45);',
+    'display:none;align-items:center;justify-content:center;padding:16px}',
+    '#fw-overlay.open{display:flex}',
+    '#fw-panel{position:relative;width:min(440px,100%);max-height:min(82vh,760px);overflow:auto;',
+    'background:#23262b;color:#e8eaed;border:1px solid #3a3d44;border-radius:12px;',
+    'box-shadow:0 8px 30px rgba(0,0,0,.5);font:13px/1.55 system-ui,sans-serif;padding:16px}',
     '#fw-panel h3{margin:0 0 8px;font-size:13px;color:#9aa0a6;font-weight:600}',
-    '#fw-panel .fw-sec{margin-bottom:16px}',
+    '#fw-panel .fw-sec{margin-bottom:4px}',
     '#fw-panel .fw-row{display:flex;justify-content:space-between;gap:8px;margin:3px 0}',
     '#fw-panel .fw-row b{font-weight:500;word-break:break-all;text-align:right}',
     '#fw-panel .fw-row span{color:#9aa0a6;flex-shrink:0}',
+    '#fw-panel .fw-hint{color:#9aa0a6;font-size:11px;margin:4px 0}',
     '#fw-panel .fw-b{background:#2d3340;border:1px solid #444b5a;color:#dfe3ea;',
     'border-radius:8px;padding:6px 10px;cursor:pointer;font:12px system-ui,sans-serif}',
     '#fw-panel .fw-b:hover{background:#343b4a}',
@@ -91,20 +94,147 @@
     '#fw-panel a{color:#8ab4f8}',
     '#fw-panel .fw-close{position:absolute;top:8px;right:10px;background:none;border:none;',
     'color:#9aa0a6;font-size:16px;cursor:pointer}',
+    '#fw-panel .fw-src{margin:8px 0 0;padding-top:8px;border-top:1px solid #33353a}',
+    '#fw-panel .fw-src input{width:100%;box-sizing:border-box;background:#1b1d21;',
+    'border:1px solid #444b5a;color:#e8eaed;border-radius:8px;padding:6px 8px;',
+    'font:12px ui-monospace,monospace;margin:2px 0 6px}',
+    '#fw-panel .fw-src .fw-grid{grid-template-columns:1fr 1fr 1fr}',
+    '.fw-menu-sep{height:1px;margin:6px 4px;background:var(--st-line,rgba(128,128,128,.25))}',
   ].join('');
   var st = document.createElement('style');
+  st.id = 'fw-style';
   st.textContent = CSS;
   document.head.appendChild(st);
 
-  var btnEl = el('button', { id: 'fw-btn', text: 'fn', title: 'fnOS：应用更新 / 存储' });
-  var panel = el('div', { id: 'fw-panel' });
-  panel.appendChild(el('button', { class: 'fw-close', text: '×' }));
-  panel.querySelector('.fw-close').addEventListener('click', function () {
-    panel.style.display = 'none';
+  // ================= 屏蔽原应用更新 UI + 「更多」菜单注入 =================
+  // 官方「设置 → 关于 → 更新」整块：含 .settings-versions（Strata/Engine 版本行 +
+  // 检查更新按钮）、自动检查开关、Installed engines/Diagnostics。只加 class，不改源码。
+  function hideLegacyUpdates() {
+    var secs = document.querySelectorAll('section.settings-section');
+    for (var i = 0; i < secs.length; i++) {
+      if (secs[i].querySelector('.settings-versions')) secs[i].classList.add('fnos-legacy-hidden');
+    }
+    var btns = document.querySelectorAll('.nav-update-btn');
+    for (var j = 0; j < btns.length; j++) btns[j].classList.add('fnos-legacy-hidden');
+    // 设置搜索的匹配 field 里也可能出现「自动检查更新」开关：label 与开关 aria-label 同源
+    var fields = document.querySelectorAll('.field');
+    for (var k = 0; k < fields.length; k++) {
+      var lbl = fields[k].querySelector('.field__label');
+      var sw = fields[k].querySelector('[role="switch"][aria-label]');
+      if (!lbl || !sw) continue;
+      var t = (lbl.textContent || '').trim();
+      if (t && t === sw.getAttribute('aria-label') &&
+          /update|更新|aktualis|mise|actualiz|обнов|atualiz|업데이트|עדכון|アプデ/i.test(t)) {
+        fields[k].classList.add('fnos-legacy-hidden');
+      }
+    }
+  }
+
+  function menuIcon(inner) {
+    var s = document.createElement('span');
+    s.setAttribute('aria-hidden', 'true');
+    s.style.display = 'inline-flex';
+    s.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+      'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + inner + '</svg>';
+    return s;
+  }
+
+  function addMoreMenuItems(menu, moreBtn) {
+    var sep = el('div', { class: 'fw-menu-sep', role: 'separator' });
+    var itemUpdate = el('button', {
+      type: 'button', role: 'menuitem', class: 'menu__item', 'data-fnos-menu-item': 'update',
+    });
+    itemUpdate.appendChild(menuIcon(
+      '<path d="M21 12a9 9 0 0 1-15.5 6.4"/><path d="M3 12a9 9 0 0 1 15.5-6.4"/>' +
+      '<path d="M21 3v6h-6"/><path d="M3 21v-6h6"/>'));
+    itemUpdate.appendChild(el('span', { text: '检查应用更新…' }));
+    itemUpdate.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try { moreBtn.click(); } catch (e) { /* ignore */ }
+      openPanel('update');
+    });
+
+    var itemStorage = el('button', {
+      type: 'button', role: 'menuitem', class: 'menu__item', 'data-fnos-menu-item': 'storage',
+    });
+    itemStorage.appendChild(menuIcon(
+      '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>' +
+      '<path d="M7 16h.01"/><path d="M11 16h.01"/>'));
+    itemStorage.appendChild(el('span', { text: '存储位置…' }));
+    itemStorage.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try { moreBtn.click(); } catch (e) { /* ignore */ }
+      openPanel('storage');
+    });
+
+    menu.appendChild(sep);
+    menu.appendChild(itemUpdate);
+    menu.appendChild(itemStorage);
+  }
+
+  // 「更多」菜单是 FloatingMenu 的 portal（body > div.menu[role=menu]）；它的
+  // aria-label 与触发按钮的 aria-label 相同（tr("More")）。其他菜单不会命中。
+  function injectMenuItems() {
+    var moreBtn = document.querySelector('.nav__more[aria-haspopup="menu"]');
+    if (!moreBtn || moreBtn.getAttribute('aria-expanded') !== 'true') return;
+    var label = moreBtn.getAttribute('aria-label') || moreBtn.getAttribute('title') || '';
+    if (!label) return;
+    var menus = document.querySelectorAll('.menu[role="menu"]');
+    for (var i = 0; i < menus.length; i++) {
+      var m = menus[i];
+      if (m.querySelector('[data-fnos-menu-item]')) continue;
+      if (m.getAttribute('aria-label') !== label) continue;
+      addMoreMenuItems(m, moreBtn);
+    }
+  }
+
+  var domWorkScheduled = false;
+  function scheduleDomWork() {
+    if (domWorkScheduled) return;
+    domWorkScheduled = true;
+    setTimeout(function () { domWorkScheduled = false; hideLegacyUpdates(); injectMenuItems(); }, 0);
+  }
+
+  // 旧版缓存里可能有「Update available」结果：清掉（原更新检查已被网关屏蔽）。
+  try { localStorage.removeItem('strata.update-check.v1'); } catch (e) { /* ignore */ }
+
+  // ================= 对话框外壳 =================
+  var overlay = el('div', { id: 'fw-overlay' });
+  var panel = el('div', {
+    id: 'fw-panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'fnOS 应用面板',
+  });
+  overlay.appendChild(panel);
+  document.body.appendChild(overlay);
+
+  var closeBtn = el('button', { type: 'button', class: 'fw-close', text: '×', 'aria-label': '关闭' });
+  closeBtn.addEventListener('click', function () { closePanel(); });
+  panel.appendChild(closeBtn);
+  overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closePanel(); });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && overlay.classList.contains('open')) closePanel();
   });
 
+  var upSec = el('div', { class: 'fw-sec', 'data-sec': 'update' });
+  var stSec = el('div', { class: 'fw-sec', 'data-sec': 'storage' });
+  panel.appendChild(upSec);
+  panel.appendChild(stSec);
+
+  function openPanel(view) {
+    overlay.classList.add('open');
+    panel.setAttribute('data-view', view);
+    upSec.style.display = view === 'update' ? '' : 'none';
+    stSec.style.display = view === 'storage' ? '' : 'none';
+    if (view === 'update') loadUpdate(false);
+    else loadStorage();
+  }
+  function closePanel() {
+    overlay.classList.remove('open');
+    if (upPoll) { clearInterval(upPoll); upPoll = null; }
+  }
+
   // ================= 应用更新 =================
-  var upSec = el('div', { class: 'fw-sec' });
   upSec.appendChild(el('h3', { text: '应用更新' }));
   var upRows = el('div', {});
   var upCl = el('pre', { class: 'fw-cl', style: 'display:none' });
@@ -122,7 +252,39 @@
   upSec.appendChild(upProg);
   upSec.appendChild(upActions);
   upSec.appendChild(upMsg);
-  panel.appendChild(upSec);
+
+  // --- 更新源（镜像站，默认 github.com）---
+  var srcInfo = null;
+  var srcRow = el('div', { class: 'fw-row' });
+  srcRow.appendChild(el('span', { text: '更新源' }));
+  var srcValueEl = el('b', { text: 'https://github.com（默认）' });
+  srcRow.appendChild(srcValueEl);
+  var srcToggle = btn('更改更新源…', '', function () {
+    var open = srcBox.style.display === 'block';
+    srcBox.style.display = open ? 'none' : 'block';
+    if (!open) srcInput.value = (srcInfo && srcInfo.value) || '';
+  });
+  var srcBox = el('div', { class: 'fw-src', style: 'display:none' });
+  var srcInput = document.createElement('input');
+  srcInput.type = 'text';
+  srcInput.setAttribute('aria-label', '更新源地址');
+  srcInput.placeholder = 'https://github.com 或镜像站地址，或完整 feed URL（.json）';
+  var srcHint = el('div', {
+    class: 'fw-hint',
+    text: '镜像站填 base 地址（与 github.com 同构路径），或完整 feed URL（以 .json 结尾）。默认 https://github.com',
+  });
+  var srcMsg = el('div', { class: 'fw-msg' });
+  var srcBtns = el('div', { class: 'fw-grid' });
+  srcBtns.appendChild(btn('保存', 'primary', function () { saveSource(srcInput.value); }));
+  srcBtns.appendChild(btn('恢复默认', '', function () { saveSource(''); }));
+  srcBtns.appendChild(btn('取消', '', function () { srcBox.style.display = 'none'; }));
+  srcBox.appendChild(srcInput);
+  srcBox.appendChild(srcHint);
+  srcBox.appendChild(srcBtns);
+  srcBox.appendChild(srcMsg);
+  upSec.appendChild(srcRow);
+  upSec.appendChild(srcToggle);
+  upSec.appendChild(srcBox);
 
   var upPoll = null;
   function setMsg(node, text, cls) {
@@ -131,6 +293,25 @@
   }
   function row(label, value) {
     return el('div', { class: 'fw-row' }, [el('span', { text: label }), el('b', { text: value })]);
+  }
+  function sourceLabel(s) {
+    if (!s || s.kind === 'default' || !s.value) return 'https://github.com（默认）';
+    return s.value + (s.kind === 'env' ? '（strata.env）' : '');
+  }
+
+  function saveSource(value) {
+    var v = String(value == null ? '' : value).trim();
+    setMsg(srcMsg, '保存中…');
+    post('update/source', { source: v }).then(function (r) {
+      if (r.error) { setMsg(srcMsg, '保存失败：' + r.error, 'err'); return; }
+      if (r.source) {
+        srcInfo = r.source;
+        srcValueEl.textContent = sourceLabel(r.source);
+      }
+      srcBox.style.display = 'none';
+      setMsg(srcMsg, '已保存更新源并清除缓存。', 'ok');
+      loadUpdate(true);
+    }).catch(function (e) { setMsg(srcMsg, '保存失败：' + e.message, 'err'); });
   }
 
   function loadUpdate(force) {
@@ -142,13 +323,17 @@
       if (d.latest) upRows.appendChild(row('最新版本', d.latest));
       if (d.strata_version) upRows.appendChild(row('Strata 版本', d.strata_version));
       if (d.cached) upRows.appendChild(row('（feed 缓存）', '6 小时内'));
+      if (d.source) {
+        srcInfo = d.source;
+        srcValueEl.textContent = sourceLabel(d.source);
+      }
       if (d.changelog) {
         upCl.textContent = '更新内容：\n' + d.changelog;
         upCl.style.display = '';
       } else upCl.style.display = 'none';
       clear(upActions);
       if (d.feedError && !d.latest) {
-        setMsg(upMsg, '检查更新失败：' + d.feedError + '（可重试，或确认 NAS 能访问 github.com）', 'err');
+        setMsg(upMsg, '检查更新失败：' + d.feedError + '（可重试，或在下方「更新源」填镜像站链接）', 'err');
         upActions.appendChild(btn('重试', '', function () { loadUpdate(true); }));
         return;
       }
@@ -164,6 +349,7 @@
       // 已有下载完成/进行中的包：直接给安装入口
       var u = d.update || readUpdateStateCache();
       if (u && u.status === 'done') offerInstall(u);
+      else if (u && u.status === 'downloading') { upProg.style.display = ''; pollDownload(); }
     }).catch(function (e) {
       setMsg(upMsg, '请求失败：' + e.message, 'err');
     });
@@ -233,7 +419,6 @@
   }
 
   // ================= 存储位置 =================
-  var stSec = el('div', { class: 'fw-sec' });
   stSec.appendChild(el('h3', { text: '存储位置' }));
   var stRows = el('div', {});
   var stGrid = el('div', { class: 'fw-grid' });
@@ -243,7 +428,6 @@
   stSec.appendChild(stGrid);
   stSec.appendChild(stMig);
   stSec.appendChild(stMsg);
-  panel.appendChild(stSec);
 
   var storageData = null;
   var pendingStorageDir = null; // 面板里刚选的存储根（迁移目标）
@@ -391,15 +575,13 @@
     }).catch(function (e) { setMsg(stMsg, '保存失败：' + e.message, 'err'); });
   }
 
-  // --- 开关 ---
-  document.body.appendChild(btnEl);
-  document.body.appendChild(panel);
-
-  btnEl.addEventListener('click', function () {
-    var showing = panel.style.display === 'block';
-    if (showing) { panel.style.display = 'none'; return; }
-    panel.style.display = 'block';
-    loadUpdate(false);
-    loadStorage();
-  });
+  // --- 启动：DOM 观察（隐藏原更新 UI / 注入「更多」菜单项）---
+  function startDomWork() {
+    hideLegacyUpdates();
+    injectMenuItems();
+    var mo = new MutationObserver(scheduleDomWork);
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+  if (document.body) startDomWork();
+  else document.addEventListener('DOMContentLoaded', startDomWork);
 })();

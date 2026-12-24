@@ -11,8 +11,8 @@ name: Auto build fpk (Strata latest)
 # 发布物：本仓库 GitHub Release（tag fn-strata-<strata版本>-<rev>），附 fn-strata-*.fpk 与 MANIFEST.txt
 # （溯源：feed/control/node 的 SHA-256、源码 commit 等）；同时上传 Actions artifact。
 # 另附 fn-strata-update.json（应用内更新 feed：版本/下载地址/sha256/更新说明），
-# 网关 __fnos/update 路由默认读 latest/download/fn-strata-update.json（可用
-# STRATA_UPDATE_FEED 环境变量指向镜像）。
+# 网关 __fnos/update 路由默认读 latest/download/fn-strata-update.json（应用内
+# 「更新源」可改镜像；部署可用 STRATA_FNOS_UPDATE_FEED 环境变量覆盖）。
 # 需要仓库 Settings → Actions → General 允许 workflow 的权限（本文件已声明 contents: write）。
 
 on:
@@ -96,9 +96,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.target.outputs.tag }}"
+          HAS_FEED=false
           if [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists — nothing to do."
+            HAS_FEED=$(gh release view "$TAG" --json assets \
+              --jq '.assets | map(.name) | index("fn-strata-update.json") != null' 2>/dev/null || echo false)
+          fi
+          if [ "${{ inputs.force }}" != "true" ] && [ "$HAS_FEED" = "true" ]; then
+            echo "Release $TAG already exists with its update feed — nothing to do."
             echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.force }}" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists but has no fn-strata-update.json — rebuilding to add the feed."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -150,8 +158,9 @@ jobs:
           NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
           校验链与构件 SHA-256 见 MANIFEST.txt。
           安装：fnOS 应用中心 → 手动安装 → 选择 fn-strata-*.fpk（第三方未签名包会有提示，属预期）。
-          应用本体更新走 fnOS 应用中心（装新 fpk）；Control/引擎更新仍由应用内官方 feed 完成。
-          装好后可在应用右下角悬浮球里检查更新、下载并一键安装新 fpk，以及自选存储目录迁移数据。"
+          应用本体更新走 fnOS 应用中心（装新 fpk），或装好后在应用侧栏「更多」菜单 →「检查应用更新…」里
+          检查更新、下载并一键安装新 fpk；同一菜单的「存储位置…」可自选存储目录并迁移数据。
+          更新源可在更新面板里改镜像站链接（默认 github.com）；原应用「设置 → 关于 → 更新」区块已隐藏。"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$FPK" build/MANIFEST.txt --clobber
           else

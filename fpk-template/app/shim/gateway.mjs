@@ -113,7 +113,7 @@ const ADAPTER =
   `var oe=window.EventSource;if(oe){window.EventSource=function(u,init){return new oe(fixUrl(typeof u==="string"?u:String(u)),init);};}` +
   `})();</script>`;
 
-// fnOS 应用内面板脚本（右下角悬浮按钮：应用更新 + 存储迁移）。仅网关注入；
+// fnOS 应用内面板脚本（「更多」菜单条目：应用更新 + 存储迁移）。仅网关注入；
 // 8791 端口入口不经过 shim，自然没有（widget.js 缺失时脚本 404，无副作用）。
 const WIDGET_TAG = `<script src="${PREFIX}/__fnos/widget.js" defer></script>`;
 
@@ -138,17 +138,21 @@ function decompress(buf, encoding) {
 // fnOS 面板：/app/fn-strata/__fnos/* —— 应用内更新 + 存储迁移
 // --------------------------------------------------------------------------
 // 路由（除 widget.js/sdk.js 外全部 JSON）：
-//   GET  /__fnos/update            检查新 fpk（GitHub Releases feed，6 小时缓存）
+//   GET  /__fnos/update            检查新 fpk（本仓库 Release feed，6 小时缓存）
 //   POST /__fnos/update/download   下载新 fpk 到 $TRIM_PKGTMP/updates/（异步，202）
 //   GET  /__fnos/update/status     下载进度 / sha256 校验结果
 //   POST /__fnos/update/install    校验 sha256 后 appcenter-cli install-fpk（sudoers 免密）
+//   POST /__fnos/update/source     设置/重置自定义更新源（镜像站，默认 github.com）
 //   GET  /__fnos/storage           当前存储目录 + host 生效模型目录 + 迁移进度
 //   POST /__fnos/storage           写存储键到 strata.env（可选：切换 host 模型目录 / 重启）
 //   POST /__fnos/storage/migrate   旧存储根迁移到新根（异步，202）
 //   GET  /__fnos/widget.js         面板脚本（ADAPTER 注入官方 UI）
 //   GET  /__fnos/sdk.js            @trimjs/web-app（build.py 内置；目录选择器授权）
 //
-// feed 地址可用 STRATA_UPDATE_FEED（strata.env）覆盖，便于镜像/内网源。
+// 更新源（fpk 更新 feed）默认 github.com；可在应用内「更新源」改（写
+// $TRIM_PKGETC/update-source.json），部署级可用 STRATA_FNOS_UPDATE_FEED 覆盖。
+// 注意别用 STRATA_UPDATE_FEED：上游 host 的 Control 运行时把它当官方
+// Control/引擎 feed 的 --feed（control-runtime.mjs），会互相污染。
 
 const SHIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WIDGET_FILE = path.join(SHIM_DIR, 'widget.js');
@@ -164,8 +168,10 @@ const MIGRATE_STATE_FILE = path.join(PKGTMP, 'migrate-state.json');
 const UPDATE_LOG = path.join(PKGVAR, 'update.log');
 const UPDATE_CONF_FILE = path.join(PKGETC, 'update.conf');
 const ENV_FILE = path.join(PKGETC, 'strata.env');
-const FEED_URL = process.env.STRATA_UPDATE_FEED ||
-  'https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json';
+const UPDATE_SOURCE_FILE = path.join(PKGETC, 'update-source.json');
+const FEED_ENV = 'STRATA_FNOS_UPDATE_FEED';
+const DEFAULT_UPDATE_BASE = 'https://github.com';
+const DEFAULT_FEED_URL = `${DEFAULT_UPDATE_BASE}/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`;
 const FEED_TTL_MS = 6 * 60 * 60 * 1000;
 
 function json(res, code, obj) {
@@ -203,6 +209,71 @@ function readUpdateConf() {
   return out;
 }
 
+// --- 更新源（fpk 更新 feed）-----------------------------------------------
+// 有效源：UI 保存的 update-source.json → STRATA_FNOS_UPDATE_FEED → 默认 GitHub。
+function cleanSourceValue(v) {
+  return String(v == null ? '' : v).trim();
+}
+
+function readUpdateSourceSetting() {
+  let fileVal = '';
+  try {
+    const j = JSON.parse(fs.readFileSync(UPDATE_SOURCE_FILE, 'utf8'));
+    if (j && typeof j.source === 'string') fileVal = cleanSourceValue(j.source);
+  } catch { /* 无文件或损坏：回退 env/默认 */ }
+  if (fileVal) return { value: fileVal, kind: 'custom' };
+  const envVal = cleanSourceValue(process.env[FEED_ENV] || '');
+  if (envVal) return { value: envVal, kind: 'env' };
+  return { value: '', kind: 'default' };
+}
+
+function describeUpdateSource(value) {
+  const v = cleanSourceValue(value);
+  if (!v) {
+    return { value: '', kind: 'default', isBase: true, base: DEFAULT_UPDATE_BASE,
+      feedUrl: DEFAULT_FEED_URL };
+  }
+  let withScheme = v;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(withScheme)) withScheme = 'https://' + withScheme;
+  let u;
+  try { u = new URL(withScheme); } catch { throw new Error('更新源不是合法的 URL'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('更新源只支持 http/https');
+  const norm = withScheme.replace(/\/+$/, '');
+  if (/\.json$/i.test(u.pathname)) {
+    // 完整 feed 地址：原样使用，下载地址也由 feed 自己给出
+    return { value: norm, kind: 'custom', isBase: false, base: '', feedUrl: norm };
+  }
+  // 镜像站/base：按 GitHub 同构路径拼 feed（也支持 https://proxy/https://github.com 前缀式）
+  return { value: norm, kind: 'custom', isBase: true, base: norm,
+    feedUrl: `${norm}/pluto097/fn-strata/releases/latest/download/fn-strata-update.json` };
+}
+
+function currentUpdateSource() {
+  const setting = readUpdateSourceSetting();
+  try {
+    const src = describeUpdateSource(setting.value);
+    src.kind = setting.kind;
+    return src;
+  } catch {
+    // 配置损坏/环境变量非法：回到默认 GitHub，避免整个更新面板 500
+    const src = describeUpdateSource('');
+    src.invalid = setting.value;
+    return src;
+  }
+}
+
+// feed 里的 url（GitHub 直链）→ 镜像 base 下的同构 URL；完整 feed 源不改写。
+function mirrorDownloadUrl(url, src) {
+  if (typeof url !== 'string' || !url) return url;
+  src = src || currentUpdateSource();
+  let u;
+  try { u = new URL(url, src.feedUrl); } catch { return url; }
+  if (src.isBase && /^(www\.)?github\.com$/i.test(u.hostname)) {
+    return src.base.replace(/\/+$/, '') + u.pathname + u.search + u.hash;
+  }
+  return u.toString();
+}
+
 function readBody(req, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -232,15 +303,21 @@ function versionCmp(a, b) {
 }
 
 async function fetchFeed(force) {
+  const src = currentUpdateSource();
   const cache = readJsonFile(UPDATE_CACHE_FILE, null);
-  const fresh = cache && cache.data && (Date.now() - (cache.fetchedAt || 0)) < FEED_TTL_MS;
-  if (!force && fresh) return { data: cache.data, cached: true };
-  const resp = await fetch(FEED_URL, { redirect: 'follow', signal: AbortSignal.timeout(10_000) });
+  const fresh = cache && cache.data && cache.feedUrl === src.feedUrl
+    && (Date.now() - (cache.fetchedAt || 0)) < FEED_TTL_MS;
+  if (!force && fresh) return { data: cache.data, cached: true, source: src };
+  const resp = await fetch(src.feedUrl, {
+    redirect: 'follow',
+    headers: { accept: 'application/json', 'user-agent': 'fn-strata-fnos-gateway' },
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!resp.ok) throw new Error(`feed HTTP ${resp.status}`);
   const data = await resp.json();
   if (!data || !data.fpk_version) throw new Error('feed missing fpk_version');
-  writeJsonFile(UPDATE_CACHE_FILE, { fetchedAt: Date.now(), data });
-  return { data, cached: false };
+  writeJsonFile(UPDATE_CACHE_FILE, { fetchedAt: Date.now(), feedUrl: src.feedUrl, data });
+  return { data, cached: false, source: src };
 }
 
 // host 每次启动随机 token：从它自己服务的 HTML 里抓（与页面 meta 同源同值）。
@@ -477,25 +554,59 @@ async function handleFnos(req, res, sub, params) {
 
   if (route === 'GET /__fnos/update') {
     let feed = null, feedError = null, cached = false;
+    let src = currentUpdateSource();
     try {
       const r = await fetchFeed(params.get('force') === '1');
       feed = r.data;
       cached = r.cached;
+      src = r.source || src;
     } catch (e) { feedError = String((e && e.message) || e); }
     const current = process.env.TRIM_APPVER || null;
-    const out = { current, feedUrl: FEED_URL, cached };
+    const out = {
+      current, feedUrl: src.feedUrl, defaultFeedUrl: DEFAULT_FEED_URL,
+      source: { value: src.value, kind: src.kind, feedUrl: src.feedUrl }, cached,
+    };
     if (feed) {
       out.latest = feed.fpk_version;
       out.strata_version = feed.strata_version || null;
       out.changelog = feed.changelog || '';
-      out.url = feed.url || null;
+      out.url = mirrorDownloadUrl(feed.url, src) || null;
       out.sha256 = feed.sha256 || null;
       out.filename = feed.filename || null;
       out.published_at = feed.published_at || null;
       out.hasUpdate = current ? versionCmp(feed.fpk_version, current) > 0 : false;
     }
+    out.update = readJsonFile(UPDATE_STATE_FILE, null);
     if (feedError) out.feedError = feedError;
     return json(res, 200, out);
+  }
+
+  // 保存/重置自定义更新源（镜像站）。空 source = 恢复默认（github.com）。
+  if (route === 'POST /__fnos/update/source') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); }
+    catch { return json(res, 400, { error: 'bad json body' }); }
+    const raw = cleanSourceValue(body.source);
+    try {
+      if (raw) {
+        const d = describeUpdateSource(raw);
+        fs.mkdirSync(PKGETC, { recursive: true });
+        const tmp = UPDATE_SOURCE_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify({ source: d.value }, null, 2) + '\n', 'utf8');
+        fs.renameSync(tmp, UPDATE_SOURCE_FILE);
+      } else {
+        try { fs.rmSync(UPDATE_SOURCE_FILE, { force: true }); } catch { /* 无文件 */ }
+      }
+    } catch (e) {
+      return json(res, 400, { error: String((e && e.message) || e) });
+    }
+    try { fs.rmSync(UPDATE_CACHE_FILE, { force: true }); } catch { /* 无缓存 */ }
+    const src = currentUpdateSource();
+    return json(res, 200, {
+      ok: true,
+      source: { value: src.value, kind: src.kind, feedUrl: src.feedUrl },
+      feedUrl: src.feedUrl,
+    });
   }
 
   if (route === 'POST /__fnos/update/download') {
@@ -503,6 +614,7 @@ async function handleFnos(req, res, sub, params) {
     let info = {};
     try { info = JSON.parse((await readBody(req)) || '{}'); }
     catch { return json(res, 400, { error: 'bad json body' }); }
+    const src = currentUpdateSource();
     if (!info.url) {
       try {
         const feed = (await fetchFeed(false)).data;
@@ -517,6 +629,7 @@ async function handleFnos(req, res, sub, params) {
       }
     }
     if (!info.url) return json(res, 400, { error: '没有下载地址（feed 缺 url？）' });
+    info.url = mirrorDownloadUrl(info.url, src);
     startDownload(info).catch(() => {});
     return json(res, 202, { status: 'downloading', url: info.url });
   }
@@ -712,6 +825,25 @@ const server = http.createServer((req, res) => {
       return;
     }
     const stripped = stripPrefix(pathname);
+    // 屏蔽官方自更新检查：fnOS 包的更新只走自家 __fnos 更新源（「更多」菜单 →
+    // 检查应用更新）。原「设置 → 关于 → 更新」的检查在这里直接应答成「最新」，
+    // 不转发 host、不联系上游 feed（对应 UI 也已由 widget 隐藏）。
+    if (req.method === 'GET' && (stripped === null ? pathname : stripped) === '/api/updates/check') {
+      json(res, 200, {
+        checkedAt: new Date().toISOString(),
+        strata: {
+          installedVersion: process.env.TRIM_APPVER || null,
+          status: 'current', canInstall: false,
+          message: 'Updates are handled by the fnOS app (More → Check for app updates).',
+        },
+        engine: {
+          installedVersion: null, status: 'unavailable', canInstall: false,
+          message: 'Engine updates are handled together with the fnOS app.',
+        },
+        fnos: true,
+      });
+      return;
+    }
     // 网关只会转发前缀下的请求；本地 TCP 模式下允许无前缀直达（便于调试）。
     const targetPath = stripped === null ? req.url : stripped + search;
 

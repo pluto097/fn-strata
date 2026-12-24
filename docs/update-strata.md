@@ -20,8 +20,8 @@ python tools/fpk-build/build.py --smoke
 
 **版本号规则**：新 Strata 版本默认就是**纯 Strata 版本号**（如 0.2.36 → `fn-strata-0.2.36.fpk`，无 `-8`/`-1` 后缀）。
 只有同一 Strata 版本需要重新打包（模板/脚本改动）时才用修订后缀 `-<rev>`：`pins.toml` 的
-`[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=8、rev_for=0.2.35 → 0.2.35-8）；上游发新版
-（0.2.36）时自动回到 0。同版本重建：把 `rev` 加 1，或 workflow 手动填 `rev`，或命令行 `--rev N`。
+`[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=1、rev_for=0.2.40 → 0.2.40-1）；上游发新版
+（0.2.41）时自动回到 0。同版本重建：把 `rev` 加 1，或 workflow 手动填 `rev`，或命令行 `--rev N`。
 
 管线自动完成（全平台，Windows 本机即可）：
 
@@ -47,7 +47,8 @@ python tools/fpk-build/build.py --smoke
 - `schedule` 每天（cron `0 0 * * *`，UTC=北京时间 08:00）检查上游 `latest.json`；
 - 解析 Strata 版本与 fpk 版本：`inputs.rev` 为空 → 调 `build.effective_rev()`（默认 0 = 纯版本号；
   pins 的 rev 只对 rev_for 指定版本生效）→ fpk 版本 = `0.2.36` 或 `0.2.36-<rev>`；
-  tag = `fn-strata-<fpk版本>`；本仓库已有该 tag 的 GitHub Release → 跳过；
+  tag = `fn-strata-<fpk版本>`；本仓库已有该 tag 的 GitHub Release**且** assets 里有
+  `fn-strata-update.json` → 跳过（release 存在但缺 feed 时会重建并补上，自愈）；
 - 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →
   upload-artifact → `gh release create`（附 `fn-strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
 - 随后 `gh release upload --clobber` 追加 `fn-strata-update.json`（应用内更新
@@ -61,15 +62,15 @@ python tools/fpk-build/build.py --smoke
 ## 应用内更新 feed（终端用户）
 
 每次 Release 除 fpk 与 MANIFEST.txt 外还上传 `fn-strata-update.json`，供应用内
-右下角悬浮球「检查更新」读取：
+侧栏「更多」→「检查应用更新…」读取：
 
 ```json
 {
-  "fpk_version": "0.2.35-9",
-  "strata_version": "0.2.35",
-  "tag": "fn-strata-0.2.35-9",
-  "filename": "fn-strata-0.2.35-9.fpk",
-  "url": "https://github.com/pluto097/fn-strata/releases/download/fn-strata-0.2.35-9/fn-strata-0.2.35-9.fpk",
+  "fpk_version": "0.2.40-1",
+  "strata_version": "0.2.40",
+  "tag": "fn-strata-0.2.40-1",
+  "filename": "fn-strata-0.2.40-1.fpk",
+  "url": "https://github.com/pluto097/fn-strata/releases/download/fn-strata-0.2.40-1/fn-strata-0.2.40-1.fpk",
   "sha256": "<fpk 的 sha256>",
   "changelog": "<与 manifest changelog= 同源的一行说明>",
   "published_at": "2026-12-23T00:00:00Z"
@@ -77,17 +78,22 @@ python tools/fpk-build/build.py --smoke
 ```
 
 - 网关默认读 `https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`
-  （6 小时缓存，面板可强制刷新）；自建镜像/私有部署时在 `strata.env` 设
-  `STRATA_UPDATE_FEED=<你的 feed 地址>` 覆盖。
+  （6 小时缓存，面板可强制刷新）；可在更新对话框的「更新源」里改镜像站链接（base 地址
+  与 GitHub 同构路径，或完整 feed URL），保存在 `$TRIM_PKGETC/update-source.json`
+  （默认 github.com，可一键恢复默认）。部署级可用 `STRATA_FNOS_UPDATE_FEED` 覆盖；
+  **不要用 `STRATA_UPDATE_FEED`**——上游 host 的 Control 运行时把它当官方 Control/引擎
+  feed 的 `--feed`。
 - 安装链：下载（流式 + SHA-256）→ `sudo -n appcenter-cli install-fpk`（sudoers 在
   install/upgrade 回调预配）；sha256 不符拒装。细节见
-  [docs/fnos-integration.md](fnos-integration.md) §7.5/§12。
+  [docs/fnos-integration.md](fnos-integration.md) §7.5/§12/§13。
+- 原应用「设置 → 关于 → 更新」区块在网关入口下已被隐藏（`/api/updates/check`
+  由网关直接应答 `current`），应用更新只走本 feed。
 
 ## 哪些更新不需要重打包
 
 | 变化 | 是否需要重打包 fpk |
 | --- | --- |
-| 引擎更新（cuda/hip/sycl 组件） | **否**：应用运行时经官方 feed（Ed25519 签名）在 UI 内更新 |
+| 引擎更新（cuda/hip/sycl 组件） | **否**（官方 feed，Ed25519 签名）；v7 起设置里的官方更新入口已隐藏，随新版 fpk/重装获取 |
 | 模型更新/新模型 | 否：UI 内下载 |
 | Control/Terminal 更新 | 通常否（随包 control 走）；大版本变化时重打包以带入新 control |
 | Strata 新版本（App Host/UI/Node） | **是**：重打包（UI 自动源码重建） |

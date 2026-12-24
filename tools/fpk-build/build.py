@@ -1109,6 +1109,11 @@ def stage_smoke(ctx: dict) -> None:
     if smoke_home.exists():
         shutil.rmtree(smoke_home, ignore_errors=True)
     smoke_home.mkdir(parents=True)
+    smoke_etc = smoke_home / "etc"
+    smoke_var = smoke_home / "var"
+    smoke_tmp = smoke_home / "tmp"
+    for _d in (smoke_etc, smoke_var, smoke_tmp):
+        _d.mkdir(parents=True, exist_ok=True)
     port = _free_port()
     shim_port = _free_port()
 
@@ -1122,6 +1127,12 @@ def stage_smoke(ctx: dict) -> None:
         "STRATA_PORT": str(port),
         "STRATA_BIND": "127.0.0.1",
         "STRATA_CONTROL_DIR": str(host_root.parent / "control"),
+        # 隔离网关的配置/状态目录，避免 smoke 写到系统临时目录残留或读到旧状态
+        "TRIM_PKGETC": str(smoke_etc),
+        "TRIM_PKGVAR": str(smoke_var),
+        "TRIM_PKGTMP": str(smoke_tmp),
+        # 避免宿主环境里设置的更新源影响 smoke 的默认值断言
+        "STRATA_FNOS_UPDATE_FEED": "",
     })
     log(f"smoke: booting host on 127.0.0.1:{port} (no engine; UI/API surface only)")
     host_proc = subprocess.Popen(
@@ -1211,9 +1222,9 @@ def stage_smoke(ctx: dict) -> None:
                 import http.client
                 import re as _re
 
-                def _raw(method, path, headers=None):
+                def _raw(method, path, headers=None, body=None):
                     c = http.client.HTTPConnection("127.0.0.1", shim_port, timeout=5)
-                    c.request(method, path, headers=headers or {})
+                    c.request(method, path, body=body, headers=headers or {})
                     r = c.getresponse()
                     b = r.read().decode("utf-8", "replace")
                     st = r.status
@@ -1250,6 +1261,8 @@ def stage_smoke(ctx: dict) -> None:
                         log(f"  guard: valid token -> {st_ok} (passed), missing -> 403 OK")
 
                 # --- fnOS 面板路由（__fnos）：更新检查 / 存储信息 / widget / SDK ---
+                GITHUB_FEED = ("https://github.com/pluto097/fn-strata/releases/"
+                               "latest/download/fn-strata-update.json")
                 st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/update")
                 if st != 200:
                     failures.append(f"GET __fnos/update -> {st}")
@@ -1261,16 +1274,83 @@ def stage_smoke(ctx: dict) -> None:
                         failures.append("__fnos/update did not return JSON")
                     if "current" not in jd and "feedError" not in jd:
                         failures.append("__fnos/update payload missing current/feedError")
+                    if (not isinstance(jd.get("source"), dict)
+                            or jd.get("defaultFeedUrl") != GITHUB_FEED):
+                        failures.append("__fnos/update payload missing source/defaultFeedUrl")
                     log(f"  GET __fnos/update -> 200 (latest={jd.get('latest')}, "
                         f"feedError={jd.get('feedError')})")
+                # --- 屏蔽原更新检查：网关直接应答 current（不联系上游 feed）---
+                st, b = _raw("GET", GATEWAY_PREFIX + "/api/updates/check")
+                if st != 200:
+                    failures.append(f"GET /api/updates/check via shim -> {st}")
+                else:
+                    try:
+                        cj = json.loads(b)
+                    except ValueError:
+                        cj = {}
+                    if (cj.get("fnos") is not True
+                            or (cj.get("strata") or {}).get("status") != "current"
+                            or not cj.get("checkedAt")
+                            or not (cj.get("engine") or {}).get("status")):
+                        failures.append("gateway did not mask /api/updates/check: " + b[:200])
+                    else:
+                        log("  GET /api/updates/check -> gateway-masked current OK")
+
+                # --- 自定义更新源：非法拒绝 / 镜像 / 恢复默认 ---
+                def _post_json(path, obj):
+                    return _raw("POST", path,
+                                {"content-type": "application/json"},
+                                json.dumps(obj))
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/source",
+                                   {"source": "javascript:alert(1)"})
+                if st != 400:
+                    failures.append(f"update/source invalid url expected 400, got {st}")
+                else:
+                    log("  POST __fnos/update/source (invalid) -> 400 OK")
+                mirror = "http://127.0.0.1:1"
+                want = mirror + "/pluto097/fn-strata/releases/latest/download/fn-strata-update.json"
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/source",
+                                   {"source": mirror})
+                if st != 200:
+                    failures.append(f"update/source set mirror -> {st}")
+                else:
+                    sj = {}
+                    try:
+                        sj = json.loads(b)
+                    except ValueError:
+                        pass
+                    if not sj.get("ok") or sj.get("feedUrl") != want:
+                        failures.append(f"update/source mirror feedUrl wrong: {sj.get('feedUrl')!r}")
+                    else:
+                        log("  POST __fnos/update/source (mirror) -> feedUrl OK")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/update")
+                uj = {}
+                try:
+                    uj = json.loads(b)
+                except ValueError:
+                    pass
+                if st != 200 or uj.get("feedUrl") != want:
+                    failures.append(f"GET __fnos/update did not use custom feedUrl: {uj.get('feedUrl')!r}")
+                else:
+                    log("  GET __fnos/update uses custom mirror feedUrl OK")
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/source", {"source": ""})
+                sj = {}
+                try:
+                    sj = json.loads(b)
+                except ValueError:
+                    pass
+                if st != 200 or sj.get("feedUrl") != GITHUB_FEED:
+                    failures.append(f"update/source reset did not return default feedUrl: {sj.get('feedUrl')!r}")
+                else:
+                    log("  POST __fnos/update/source (reset) -> default GitHub feedUrl OK")
                 st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/storage")
                 if st != 200:
                     failures.append(f"GET __fnos/storage -> {st}")
                 else:
                     log("  GET __fnos/storage -> 200 OK")
                 st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/widget.js")
-                if st != 200 or "fw-btn" not in b:
-                    failures.append(f"GET __fnos/widget.js -> {st} (widget missing?)")
+                if st != 200 or "data-fnos-menu-item" not in b or "nav__more" not in b:
+                    failures.append(f"GET __fnos/widget.js -> {st} (widget missing menu integration?)")
                 else:
                     log("  GET __fnos/widget.js -> 200 OK")
                 st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/sdk.js")

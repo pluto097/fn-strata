@@ -113,9 +113,11 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 10. 卸载：选“删除”后数据卷无残留、无进程；选“保留”后文件仍在。
 11. `ps -u fn-strata` 确认非 root；`id fn-strata` 含 video/render；
     `$TRIM_PKGVAR/install.log` 无权限警告。
-12. **应用内面板（v6）**：悬浮球出现且可展开；「检查更新」返回 feed 版本或
-    feedError（feed 404 时不崩、可强制刷新）；存储面板目录选择器能打开（或退化为
-    手工输入），保存并重启后新根生效；迁移完成后抽查新根下模型/工作区文件齐全。
+12. **应用内面板（v7）**：侧栏「更多」菜单有「检查应用更新…」「存储位置…」两项；
+    原「设置 → 关于 → 更新」区块不显示、侧栏无更新按钮；「检查更新」返回 feed 版本或
+    feedError（不崩、可强制刷新）；「更新源」可改镜像链接（默认 github.com）并恢复默认；
+    存储面板目录选择器能打开（或退化为手工输入），保存并重启后新根生效；迁移完成后
+    抽查新根下模型/工作区文件齐全。
 
 ## 7. 统一网关适配器（v2 实现）
 
@@ -156,19 +158,33 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 （`"protocol": "http", "port": "8791", "url": "/"`，去掉 gateway 两字段），
 重新构建即可；shim 与 `app.sock` 保留不影响端口入口。
 
-### 7.5 应用内面板（悬浮球）与 `__fnos` 路由（v6）
+### 7.5 应用内面板（「更多」菜单）与 `__fnos` 路由（v6；v7 并入「更多」）
 
-网关在剥前缀转发时向页面注入一个悬浮球 widget（`app/shim/widget.js`，`<script>`
-标签随注入适配器一起下发），提供两块能力，全部走网关前缀、继承 NAS 登录态校验：
+网关在剥前缀转发时向页面注入面板脚本（`app/shim/widget.js`，`<script>` 标签随注入
+适配器一起下发），全部走网关前缀、继承 NAS 登录态校验。v7 起不再有右下角悬浮球：
+入口在官方侧栏「更多」菜单（FloatingMenu，portal 到 body 的 `div.menu[role=menu]`，
+`aria-label` 与 `.nav__more` 按钮相同）里注入两项——「检查应用更新…」和
+「存储位置…」，各打开一个居中对话框（遮罩 + ×/Esc 关闭）。
 
-- **更新检查 / 下载 / 安装**：`GET /__fnos/update` 读本仓库 GitHub Release feed
+- **更新检查 / 下载 / 安装**：`GET /__fnos/update` 读本仓库 Release 的更新 feed
   （默认 `https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`，
-  6 小时缓存，`force=1` 立即刷新；`STRATA_UPDATE_FEED` 环境变量可指向自建镜像）；
-  `POST /__fnos/update/download` 流式下载到 `$TRIM_PKGTMP/fnos/update-cache/` 并计算
-  SHA-256（`.part` 落盘完成后改名）；`POST /__fnos/update/install` 校验 sha256 后
-  `sudo -n appcenter-cli install-fpk`（detached，立即返回 installing；sudoers 在
-  install/upgrade 回调预配，见 §9.6），不可用时返回手动安装指引。状态与日志：
-  `update-state.json` / `update.log`。
+  6 小时缓存，`force=1` 立即刷新）；`POST /__fnos/update/download` 流式下载到
+  `$TRIM_PKGTMP/updates/` 并计算 SHA-256（`.part` 落盘完成后改名）；
+  `POST /__fnos/update/install` 校验 sha256 后 `sudo -n appcenter-cli install-fpk`
+  （detached，立即返回 installing；sudoers 在 install/upgrade 回调预配，见 §9.6），
+  不可用时返回手动安装指引。状态与日志：`update-state.json` / `update.log`。
+- **更新源（镜像站）**：默认 `https://github.com`。可在更新对话框的「更新源」里填
+  base 地址（与 GitHub 同构路径）或完整 feed URL（`.json` 结尾）→
+  `POST /__fnos/update/source` 保存到 `$TRIM_PKGETC/update-source.json`（空值=恢复
+  默认，同时清 feed 缓存）；base 模式下 feed 里的 `https://github.com/...` 下载地址
+  会换成镜像前缀。部署级可用 `STRATA_FNOS_UPDATE_FEED` 覆盖（优先级：UI 设置 →
+  该 env → 默认）。**别用 `STRATA_UPDATE_FEED`**：上游 host 的 Control 运行时把它
+  当官方 Control/引擎 feed 的 `--feed`，会互相污染。
+- **屏蔽官方更新入口**：网关对 `GET /api/updates/check` 直接作答（`status: current`，
+  带 `fnos:true` 标记），不转发 host、不联系上游 feed；widget 用 class 隐藏
+  「设置 → 关于」的整个「更新」区块（Strata/Engine 版本行、检查更新按钮、自动检查
+  开关、Installed engines/Diagnostics）和侧栏 `.nav-update-btn`，并清
+  `localStorage['strata.update-check.v1']`。仅网关入口生效（8791 端口直连保持官方原样）。
 - **存储根目录与迁移**：`GET /__fnos/storage` 返回当前存储根 / 数据 / 工作区 /
   模型目录及覆盖状态；`POST /__fnos/storage` 把 `STRATA_STORAGE_DIR` /
   `STRATA_DATA_DIR` / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR` 写入 `strata.env`
@@ -210,7 +226,8 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   - **不移动已有模型文件**：请把旧模型移到新目录，或选空目录后重新下载。
 - v3 曾加过 fnOS `wizard/config` 的「模型存储目录」字段与右下角「飞牛应用设置」按钮（@trimjs/web-app SDK、
   `micro_app=true`）——v4 已全部移除，改回应用内设置；v6（0.2.35-9）重新引入该 SDK 作为
-  应用内悬浮球存储面板的目录选择器（见 §7.5），`micro_app=true` 也回到 manifest。
+  应用内存储面板的目录选择器（见 §7.5；v7 起从「更多 → 存储位置…」打开），
+  `micro_app=true` 也回到 manifest。
 - v6 存储根：`STRATA_STORAGE_DIR` 一次覆盖数据共享卷根（`cmd/main` 的存储根默认即数据
   共享卷，导出 `STRATA_STORAGE_ROOT` + XDG_DATA_HOME/`STRATA_WORKSPACE`/`STRATA_MODELS_DIR`）；
   `STRATA_DATA_DIR` / `STRATA_WORKSPACE` / `STRATA_MODELS_DIR` 可分别覆盖各自子目录；
@@ -221,9 +238,10 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 - 原因：此前 `STRATA_APP_VERSION` = fpk 版本 `0.2.35-N`。Control 的 `app_version_key()` 把带 `-` 的当预发布（键值 < 正式版 `0.2.35`）→ feed 的 app 版本永远"更新"；
   而 fpk 里没有 Tauri shell 更新桥（`appUpdater=null`），点更新只会更新 Control/引擎，装不了 app → 提示永远在。
 - 修复：`cmd/main` 的 `STRATA_APP_VERSION` 改取 `PAYLOAD-VERSION` 的 `strata_version`（0.2.35）→ 状态 current，提示消失。
-- **应用本体更新走 fnOS 应用中心（安装新 fpk）或应用内悬浮球「检查更新」**（v6：读本仓库
-  GitHub Release feed，SHA-256 校验后下载新 fpk 并一键安装，见 §7.5/§12）；上游发新版而
-  fpk 未更新时 app 提示可能再现（点了只更新 Control/引擎），发布新 fpk 即可消除。
+- **应用本体更新走 fnOS 应用中心（安装新 fpk）或侧栏「更多」→「检查应用更新…」**
+  （v6：读本仓库 Release feed，SHA-256 校验后下载新 fpk 并一键安装，见 §7.5/§12）；
+  v7 起原「设置 → 关于 → 更新」区块与侧栏更新按钮已隐藏、`/api/updates/check`
+  由网关屏蔽，官方提示不会再出现。
 
 ### 9.4 UI 图标不显示 / 按钮排版错乱
 
@@ -278,8 +296,9 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 
 - **更新 feed**：workflow 每次 Release 随 fpk 上传 `fn-strata-update.json`
   （`{fpk_version, strata_version, tag, filename, url, sha256, changelog, published_at}`）；
-  网关默认读 `releases/latest/download/fn-strata-update.json`（6h 缓存），
-  `STRATA_UPDATE_FEED` 环境变量可指向镜像；`changelog` 与 manifest 的 `changelog=`
+  网关默认读 `releases/latest/download/fn-strata-update.json`（6h 缓存）；
+  v7 起更新源可在面板里改（存 `update-source.json`，默认 github.com），env 为
+  `STRATA_FNOS_UPDATE_FEED`；`changelog` 与 manifest 的 `changelog=`
   同源（构建时 `--changelog` 注入，压成一行）。
 - **更新链**：检查（feed 比对 fpk 版本）→ 下载（流式 + SHA-256 + `.part` 改名 +
   状态文件）→ 安装（`sudo -n appcenter-cli install-fpk`，detached；sha256 不符拒装）
@@ -291,3 +310,28 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 - **SDK 与 manifest**：构建时 `npm pack @trimjs/web-app@0.7.0` 内置
   `dist/index.cjs` 为 `app/shim/vendor/trim-sdk.js`（失败仅警告不阻断）；
   `manifest` 加 `micro_app=true` 与 `changelog=`（build.py `--changelog` 注入）。
+
+## 13. v7（0.2.40-1）：feed 404 修复、更新源镜像、入口并入「更多」菜单
+
+- **feed 404 的根因**：0.2.36–0.2.40 的 Actions run 全部基于 v6 之前的 `ec286b8`，
+  workflow 还没有上传 `fn-strata-update.json` 的步骤；而且旧逻辑「该 tag 的 release
+  已存在 → 整体 skip」永远不会补 feed。已上线的最新 release 只有 `.fpk` 与
+  `MANIFEST.txt` → `releases/latest/download/fn-strata-update.json` 404（网络正常）。
+- **修复**：pins `rev_for=0.2.40, rev=1` → 重新打包发布 `0.2.40-1`（同一 Strata
+  0.2.40 的修订版）。workflow 的「已发布」检查改为：release 存在**且** assets 里有
+  `fn-strata-update.json` 才 skip，否则重建（缺 feed 自愈）。已装的 0.2.35-9 旧
+  widget 读同一个 feed URL，新 release 出现后即可发现并升级到 0.2.40-1。
+- **更新源**：`GET /__fnos/update` 新增 `defaultFeedUrl` 与
+  `source:{value, kind:'default'|'custom'|'env', feedUrl}`，`feedUrl` 动态；
+  `POST /__fnos/update/source {source}` 写 `$TRIM_PKGETC/update-source.json`
+  （base 或以 `.json` 结尾的完整 feed URL，空=恢复默认）；缓存绑定 feedUrl。
+  环境变量改名 `STRATA_FNOS_UPDATE_FEED`，避免与上游 Control 的 `STRATA_UPDATE_FEED`
+  撞名（`control-runtime.mjs` 把它传给 `strata update --feed`）。
+  feed 的 GitHub 下载地址在 base 模式下按镜像前缀改写。
+- **入口**：删掉右下角 `fn` 悬浮球；widget 用 MutationObserver 在官方「更多」
+  FloatingMenu 里注入「检查应用更新…」「存储位置…」两项（`data-fnos-menu-item`），
+  点击后打开居中对话框；存储面板的 SDK 目录选择器不变。
+- **屏蔽原更新**：网关拦截 `GET /api/updates/check` 返回 `current`（`fnos:true`）；
+  widget 隐藏「设置 → 关于 → 更新」整块与 `.nav-update-btn`，清旧检查缓存。
+- **未做**：「feed 404 时改从 GitHub API 拼一个 feed」的兜底——会把未含 v7 的旧 fpk
+  当更新推给用户；feed 与 fpk 必须同一次构建产出。
