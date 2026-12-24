@@ -13,8 +13,8 @@ Stages (default: fetch, verify, build-ui, assemble, pack):
   verify    Ed25519 check of strata-feed.json, SHA-256 of the control
             tarball, SHA-256 of the Node archive against the digest
             recorded in Strata's own fetch-node.sh
-  build-ui  npm ci + `vite build --base=./` in app/host (the UI source is
-            official and unmodified; only the vite base flag changes)
+  build-ui  npm ci + fnOS source patches + `vite build --base=./` in app/host
+            (official source; the fnOS picker patches are applied at build time)
   assemble  merge fpk-template + payload into build/fpk-root/
   pack      run ``fnpack build --nosign`` and collect the .fpk
   smoke     (optional) boot the host + gateway shim locally and probe them
@@ -461,6 +461,311 @@ def _install_official_icons(meta: Path) -> None:
         "ui/images icon_64/icon_256)")
 
 
+# --------------------------------------------------------------------------
+# fnOS UI patches (build-time; the official source in git stays pristine)
+# --------------------------------------------------------------------------
+
+def _patch_ui_for_fnos(work: Path) -> None:
+    """Apply the fnOS integration patches to the freshly cloned official UI source.
+
+     Idempotent: an anchor already followed by the patched text is skipped; a
+     missing anchor (upstream drift) fails the build loudly. The patch sites:
+     the folder-pick bridge, the Skills gate, the three typed-path forms
+     (model directory / onboarding / local import), the host-chooser buttons
+     (models folder card, "use model files I have", local model files), the
+     composer's folder attach, and the i18n strings for the new Browse buttons.
+    """
+    src = work / "src"
+    if not (src / "lib" / "folder-pick.ts").exists():
+        raise BuildError("UI source layout changed: src/lib/folder-pick.ts missing")
+
+    # --- i18n: reserve the next sequential uiNN ids for the fnOS picker strings ---
+    loc = src / "locales"
+    en_path, zh_path = loc / "ui-en.json", loc / "ui-zh.json"
+    if not (en_path.exists() and zh_path.exists()):
+        raise BuildError("locale files ui-en.json/ui-zh.json missing")
+    en = json.loads(en_path.read_text(encoding="utf-8"))
+    zh = json.loads(zh_path.read_text(encoding="utf-8"))
+    want = [
+        ("Browse NAS folders", "浏览 NAS 文件夹"),
+        ("Browse NAS", "浏览 NAS"),
+        ("Choose a folder on the NAS", "选择 NAS 上的文件夹"),
+        ("No text files found in that folder.", "该文件夹里没有找到文本文件。"),
+    ]
+    # 按内容查 id（幂等）：已有该译文就复用它的 id，没有才分配下一个序号。
+    en_by_val = {v: k for k, v in en.items()}
+    zh_by_val = {v: k for k, v in zh.items()}
+    mx = max((int(k[2:]) for k in en if re.fullmatch(r"ui\d+", k)), default=0)
+    changed = False
+    for v_en, v_zh in want:
+        kid = en_by_val.get(v_en)
+        if kid is None:
+            mx += 1
+            kid = f"ui{mx}"
+            en_by_val[v_en] = kid
+            changed = True
+        en[kid] = v_en
+        zkid = zh_by_val.get(v_zh, kid)
+        if zkid not in zh:
+            zh[zkid] = v_zh
+            changed = True
+    if changed:
+        for p, obj in ((en_path, en), (zh_path, zh)):
+            p.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n",
+                         encoding="utf-8")
+        log("i18n: fnOS picker strings ensured in ui-en/ui-zh")
+
+    # --- text patches: (relative path under src/, anchor, replacement) ---
+    patches: list[tuple[str, str, str]] = [
+        # P1c folder-pick.ts: tr() for the picker titles.
+        ("lib/folder-pick.ts",
+         "import { ApiError, api } from './client';\n",
+         "import { ApiError, api } from './client';\nimport { tr } from './i18n';\n"),
+        # P1a folder-pick.ts: try the fnOS SDK picker before the official flow.
+        ("lib/folder-pick.ts",
+         "export async function postWithFolderFallback<T>(url: string): Promise<T | { cancelled: true }> {\n"
+         "  try { return await api.post<T>(url, {}); }\n",
+         "export async function postWithFolderFallback<T>(url: string, title?: string): Promise<T | { cancelled: true }> {\n"
+         "  // fnOS gateway: the SDK picker runs in the user's browser and answers with an absolute NAS\n"
+         "  // path (/vol1/...); the host accepts it as { path } exactly like a picked folder. SDK\n"
+         "  // unavailable (direct :8791, LAN page, bridge failure) → fall through to the official\n"
+         "  // typed-path dialog below.\n"
+         "  if (hasFnosPicker()) {\n"
+         "    let picked: string | null | undefined;\n"
+         "    try { picked = (await fnosPick({ title: title ?? tr('Choose folder') })) ?? null; }\n"
+         "    catch { picked = undefined; }\n"
+         "    if (picked) return await api.post<T>(url, { path: picked });\n"
+         "    if (picked === null) return { cancelled: true };\n"
+         "    // SDK failed: fall through to the host chooser (then the typed-path dialog).\n"
+         "  }\n"
+         "  try { return await api.post<T>(url, {}); }\n"),
+        # P1b folder-pick.ts: the bridge helpers (global declaration + accessors).
+        ("lib/folder-pick.ts",
+         "export function pageIsOnThisComputer(hostname: string): boolean {\n"
+         "  return /^(localhost|127(\\.\\d{1,3}){3}|\\[?::1\\]?)$/i.test(hostname);\n"
+         "}\n",
+         "export function pageIsOnThisComputer(hostname: string): boolean {\n"
+         "  return /^(localhost|127(\\.\\d{1,3}){3}|\\[?::1\\]?)$/i.test(hostname);\n"
+         "}\n"
+         "\n"
+         "/** fnOS gateway bridge (shim-injected pick.js): only present under the fnOS app gateway. */\n"
+         "declare global {\n"
+         "  interface Window {\n"
+         "    __FNOS_PICK_DIR__?: (opts?: { title?: string; directory?: boolean; accept?: string[] }) => Promise<string | null>;\n"
+         "  }\n"
+         "}\n"
+         "export const hasFnosPicker = (): boolean =>\n"
+         "  typeof window !== 'undefined' && typeof window.__FNOS_PICK_DIR__ === 'function';\n"
+         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
+         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n"),
+        # P7 folder-pick.ts: one-call fnOS folder helper for the host-chooser buttons.
+        ("lib/folder-pick.ts",
+         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
+         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n",
+         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
+         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n"
+         "\n"
+         "/** fnOS gateway: pick a NAS folder. null = cancelled; undefined = no bridge or SDK failure (caller falls back). */\n"
+         "export async function fnosChooseFolder(title?: string): Promise<string | null | undefined> {\n"
+         "  if (!hasFnosPicker()) return undefined;\n"
+         "  try { return (await fnosPick({ title })) ?? null; }\n"
+         "  catch { return undefined; }\n"
+         "}\n"),
+        # P2 Skills.tsx: the SDK picker works from any computer, so the
+        # "Strata's own computer" guard only applies without the bridge.
+        ("screens/Skills.tsx",
+         "import { pageIsOnThisComputer, postWithFolderFallback } from '../lib/folder-pick';",
+         "import { hasFnosPicker, pageIsOnThisComputer, postWithFolderFallback } from '../lib/folder-pick';"),
+        ("screens/Skills.tsx",
+         "        if (!pageIsOnThisComputer(window.location.hostname))",
+         "        if (!hasFnosPicker() && !pageIsOnThisComputer(window.location.hostname))"),
+        # P2c Skills.tsx: a readable picker title instead of the API path.
+        ("screens/Skills.tsx",
+         "}>('/api/skills/add') as {",
+         "}>('/api/skills/add', tr('Add skill')) as {"),
+        # P3 SettingsStorage.tsx: Browse button next to the typed model-directory form.
+        ("components/SettingsStorage.tsx",
+         "import { tr } from '../lib/i18n';",
+         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
+        ("components/SettingsStorage.tsx",
+         "<div className=\"row\"><Btn variant=\"primary\" type=\"submit\" disabled={directoryPending || directoryBlocked || !directory.trim()}>",
+         "<div className=\"row\">{hasFnosPicker() ? <Btn type=\"button\" disabled={directoryPending || directoryBlocked} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Model directory') }); if (dir) setDirectory(dir); } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS folders')}</Btn> : null}<Btn variant=\"primary\" type=\"submit\" disabled={directoryPending || directoryBlocked || !directory.trim()}>"),
+        # P4 LocalModelImport.tsx: Browse button next to the typed model path form.
+        ("components/LocalModelImport.tsx",
+         "import { tr } from '../lib/i18n';",
+         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
+        ("components/LocalModelImport.tsx",
+         "onChange={e => setPath(e.target.value)}/><Btn type=\"submit\" disabled={pending || !path.trim()}>{tr(\"Go\")}</Btn></form>",
+         "onChange={e => setPath(e.target.value)}/>{hasFnosPicker() ? <Btn type=\"button\" disabled={pending} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Model file or folder path') }); if (dir) { setPath(dir); void browse(dir); } } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS')}</Btn> : null}<Btn type=\"submit\" disabled={pending || !path.trim()}>{tr(\"Go\")}</Btn></form>"),
+        # P5 GuidedSetup.tsx: Browse button in the onboarding "existing folder" form.
+        ("components/GuidedSetup.tsx",
+         "import { tr } from '../lib/i18n';",
+         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
+        ("components/GuidedSetup.tsx",
+         "spellCheck={false}/><Btn type=\"submit\" size=\"sm\" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form>",
+         "spellCheck={false}/>{hasFnosPicker() ? <Btn type=\"button\" size=\"sm\" disabled={pending} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Existing model folder') }); if (dir) { setPath(dir); void browse(dir); } } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS')}</Btn> : null}<Btn type=\"submit\" size=\"sm\" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form>"),
+        # P6 ComposerControls.tsx: 「添加文件夹」→ SDK picker → gateway ls/read →
+        # text attachments; native webkitdirectory stays the fallback.
+        ("components/ComposerControls.tsx",
+         "import { busyDropKind } from '../lib/busy-drop';",
+         "import { busyDropKind } from '../lib/busy-drop';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
+        ("components/ComposerControls.tsx",
+         "addFilesLatest.current = files => addFiles(files);",
+         "addFilesLatest.current = files => addFiles(files);\n"
+         "    // fnOS: 「添加文件夹」→ SDK 目录选择器 → 网关列目录/读文件 → 文本附件进 composer。\n"
+         "    // 桥不可用（直连 8791/LAN）→ 回退原生 webkitdirectory 文件夹选择。\n"
+         "    async function fnosAttachFolder() {\n"
+         "      const P = (window as unknown as { __FNOS_PREFIX__?: string }).__FNOS_PREFIX__ || '';\n"
+         "      let dir: string | null;\n"
+         "      try { dir = (await fnosPick({ title: tr('Choose a folder on the NAS') })) ?? null; }\n"
+         "      catch { folder.current?.click(); return; }\n"
+         "      if (!dir) return;\n"
+         "      try {\n"
+         "        const resp = await fetch(`${P}/__fnos/ls?dir=${encodeURIComponent(dir)}`);\n"
+         "        if (!resp.ok) throw new Error((await resp.json().catch(() => ({})) as { error?: string }).error || `HTTP ${resp.status}`);\n"
+         "        const data = await resp.json() as { entries: { name: string; path: string; isDir: boolean; bytes: number }[] };\n"
+         "        const picked: File[] = [];\n"
+         "        let total = 0;\n"
+         "        for (const ent of data.entries) {\n"
+         "          if (picked.length >= 64) break;\n"
+         "          if (ent.isDir || !textTypes.test(ent.name) || ent.bytes > 256 * 1024 || total + ent.bytes > 256 * 1024) continue;\n"
+         "          const fr = await fetch(`${P}/__fnos/read?file=${encodeURIComponent(ent.path)}`);\n"
+         "          if (!fr.ok) continue;\n"
+         "          const buf = await fr.arrayBuffer();\n"
+         "          if (total + buf.byteLength > 256 * 1024) continue;\n"
+         "          total += buf.byteLength;\n"
+         "          picked.push(new File([buf], ent.name, { type: 'text/plain' }));\n"
+         "        }\n"
+         "        if (!picked.length) { onError(tr('No text files found in that folder.')); return; }\n"
+         "        await addFilesLatest.current(picked);\n"
+         "      } catch (e) {\n"
+         "        onError(e instanceof Error ? e.message : String(e));\n"
+         "      }\n"
+         "    }"),
+        ("components/ComposerControls.tsx",
+         "onClick={() => { setMenu(false); folder.current?.click(); }}",
+         "onClick={() => { setMenu(false); if (hasFnosPicker()) void fnosAttachFolder(); else folder.current?.click(); }}"),
+        # P8 ModelsFolderDialog.tsx: Settings > Storage > Models folder "Change folder"
+        # (the native ModelsFolderCard; the legacy SettingsStorage form is P3).
+        ("components/ModelsFolderDialog.tsx",
+         "import { tr, localeTag } from '../lib/i18n';",
+         "import { tr, localeTag } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
+        ("components/ModelsFolderDialog.tsx",
+         "    async function pick(path = '') {\n"
+         "        setPending(true);\n"
+         "        setError(null);\n"
+         "        setNotice('');\n"
+         "        try {\n"
+         "            const result = await api.post<{ cancelled?: boolean; plan?: Plan }>('/api/native/models-folder/plan', { path });",
+         "    async function pick(path = '') {\n"
+         "        // fnOS gateway: no typed path → the SDK folder picker first (cancel does nothing;\n"
+         "        // no bridge or SDK failure falls through to the official host chooser → typed path).\n"
+         "        if (!path) {\n"
+         "            setPending(true);\n"
+         "            const picked = await fnosChooseFolder(tr('Change folder'));\n"
+         "            setPending(false);\n"
+         "            if (picked === null) return;\n"
+         "            if (picked) path = picked;\n"
+         "        }\n"
+         "        setPending(true);\n"
+         "        setError(null);\n"
+         "        setNotice('');\n"
+         "        try {\n"
+         "            const result = await api.post<{ cancelled?: boolean; plan?: Plan }>('/api/native/models-folder/plan', { path });"),
+        # P9 UseModelFiles.tsx: "Use model files I have" → "Choose folder".
+        ("components/UseModelFiles.tsx",
+         "import { tr } from '../lib/i18n';",
+         "import { tr } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
+        ("components/UseModelFiles.tsx",
+         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
+         "        finally { setPending(false); }\n"
+         "    }\n"
+         "    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);",
+         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
+         "        finally { setPending(false); }\n"
+         "    }\n"
+         "    /* fnOS gateway: Choose folder opens the SDK picker; no bridge or SDK failure → official host chooser. */\n"
+         "    async function chooseFolder() {\n"
+         "        setPending(true);\n"
+         "        const picked = await fnosChooseFolder(tr('Folder or file'));\n"
+         "        setPending(false);\n"
+         "        if (picked === null) return;\n"
+         "        await check(picked ?? '');\n"
+         "    }\n"
+         "    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);"),
+        ("components/UseModelFiles.tsx",
+         "<Btn icon=\"folder\" disabled={busy} onClick={() => void check('')}>{tr(\"Choose folder\")}</Btn>",
+         "<Btn icon=\"folder\" disabled={busy} onClick={() => void chooseFolder()}>{tr(\"Choose folder\")}</Btn>"),
+        # P10 NativeLocalModel.tsx (CustomLocalModel): "Use local model files" → "Choose folder".
+        ("components/NativeLocalModel.tsx",
+         "import { tr } from '../lib/i18n';",
+         "import { tr } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
+        ("components/NativeLocalModel.tsx",
+         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
+         "        finally { setPending(false); }\n"
+         "    }\n"
+         "    /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */\n"
+         "    useEffect(() => { const path = initialPath || parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);",
+         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
+         "        finally { setPending(false); }\n"
+         "    }\n"
+         "    /* fnOS gateway: Choose folder opens the SDK picker; no bridge or SDK failure → official host chooser. */\n"
+         "    async function chooseFolder() {\n"
+         "        setPending(true);\n"
+         "        const picked = await fnosChooseFolder(tr('Choose folder'));\n"
+         "        setPending(false);\n"
+         "        if (picked === null) return;\n"
+         "        await check(picked ?? '');\n"
+         "    }\n"
+         "    /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */\n"
+         "    useEffect(() => { const path = initialPath || parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);"),
+        ("components/NativeLocalModel.tsx",
+         "<Btn icon=\"folder\" disabled={pending || !!active} onClick={() => void check('')}>{tr(\"Choose folder\")}</Btn>",
+         "<Btn icon=\"folder\" disabled={pending || !!active} onClick={() => void chooseFolder()}>{tr(\"Choose folder\")}</Btn>"),
+        # P11 postWithFolderFallback callers: readable picker titles / visible errors.
+        ("lib/chat-folder.ts",
+         "import { postWithFolderFallback } from './folder-pick';",
+         "import { tr } from './i18n';\nimport { postWithFolderFallback } from './folder-pick';"),
+        ("lib/chat-folder.ts",
+         "postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };",
+         "postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick', tr('Choose the folder this chat works in')) as { path?: string };"),
+        ("lib/store.ts",
+         "/** Opens the system folder chooser. Returns null when it is dismissed. */\n"
+         "export async function pickWorkspace(): Promise<string | null> {\n"
+         "  const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };\n"
+         "  return res.path ?? null;\n"
+         "}\n",
+         "/** Opens the system folder chooser. Returns null when it is dismissed. */\n"
+         "export async function pickWorkspace(): Promise<string | null> {\n"
+         "  try {\n"
+         "    const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick', tr('Add a workspace folder')) as { path?: string };\n"
+         "    return res.path ?? null;\n"
+         "  } catch (err) {\n"
+         "    pushToast('error', \"Couldn't add that folder\", err instanceof Error ? err.message : String(err));\n"
+         "    return null;\n"
+         "  }\n"
+         "}\n"),
+    ]
+
+    marker = src / ".fnos-ui-patch"
+    applied = 0
+    for rel, old, new in patches:
+        p = src / rel
+        if not p.exists():
+            raise BuildError(f"fnOS UI patch target missing: src/{rel}")
+        text = p.read_text(encoding="utf-8")
+        if new in text:
+            continue
+        if old not in text:
+            raise BuildError(f"fnOS UI patch anchor missing in src/{rel} (upstream drift?)")
+        if text.count(old) != 1:
+            raise BuildError(f"fnOS UI patch anchor not unique in src/{rel}")
+        p.write_text(text.replace(old, new), encoding="utf-8")
+        applied += 1
+    marker.write_text(f"{len(patches)} patches, {applied} applied this run\n", encoding="utf-8")
+    log(f"fnOS UI patches: {applied}/{len(patches)} applied to app/host/src")
+
+
 def stage_build_ui(ctx: dict) -> None:
     work = ctx["source_dir"] / "app" / "host"
     if not (work / "package.json").exists():
@@ -496,7 +801,8 @@ def stage_build_ui(ctx: dict) -> None:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(lock_sha, encoding="utf-8")
 
-    log("vite build --base=./ (official UI source, unmodified)")
+    _patch_ui_for_fnos(work)
+    log("vite build --base=./ (official source + build-time fnOS patches)")
     proc = subprocess.run([npm, "run", "build", "--", "--base=./"], cwd=work,
                           capture_output=True, text=True, errors="replace",
                           env=env)
@@ -1404,11 +1710,51 @@ def stage_smoke(ctx: dict) -> None:
                 else:
                     log(f"  GET __fnos/sdk.js -> {st} "
                         f"({'vendored' if st == 200 else 'not vendored (ok)'})")
-                st, b = _raw("GET", GATEWAY_PREFIX + "/")
-                if "__fnos/widget.js" not in b or "__FNOS_PREFIX__" not in b:
-                    failures.append("served page missing widget tag / __FNOS_PREFIX__")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/pick.js")
+                if st != 200 or "__FNOS_PICK_DIR__" not in b or "pickUserFile" not in b:
+                    failures.append(f"GET __fnos/pick.js -> {st} (picker bridge missing?)")
                 else:
-                    log("  page injection: widget tag + __FNOS_PREFIX__ OK")
+                    log("  GET __fnos/pick.js -> 200 OK (__FNOS_PICK_DIR__ present)")
+                # NAS ls/read 往返（聊天「添加文件夹」）：建已知文件、列目录、读回内容。
+                fnos_ls_dir = smoke_tmp / "fnos-ls"
+                fnos_ls_dir.mkdir(parents=True, exist_ok=True)
+                (fnos_ls_dir / "hello.txt").write_bytes(b"strata smoke\n")
+                ls_q = str(fnos_ls_dir).replace("\\", "/")
+                st, b = _raw("GET", GATEWAY_PREFIX + f"/__fnos/ls?dir={ls_q}")
+                try:
+                    lsj = json.loads(b)
+                except ValueError:
+                    lsj = {}
+                names = [e.get("name") for e in lsj.get("entries", [])]
+                if st != 200 or "hello.txt" not in names:
+                    failures.append(f"GET __fnos/ls -> {st} entries={names}")
+                else:
+                    log("  GET __fnos/ls -> 200, hello.txt listed OK")
+                st, b = _raw("GET", GATEWAY_PREFIX + f"/__fnos/read?file={ls_q}/hello.txt")
+                if st != 200 or b != "strata smoke\n":
+                    failures.append(f"GET __fnos/read -> {st} body={b!r}")
+                else:
+                    log("  GET __fnos/read -> 200, content OK")
+                st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/ls?dir=relative")
+                if st != 400:
+                    failures.append(f"ls relative expected 400, got {st}")
+                else:
+                    log("  GET __fnos/ls (relative) -> 400 OK")
+                st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/ls?dir=/nonexistent-smoke-dir")
+                if st != 404:
+                    failures.append(f"ls missing expected 404, got {st}")
+                else:
+                    log("  GET __fnos/ls (missing) -> 404 OK")
+                st, _ = _raw("GET", GATEWAY_PREFIX + "/__fnos/read?file=/nonexistent-smoke-file")
+                if st != 404:
+                    failures.append(f"read missing expected 404, got {st}")
+                else:
+                    log("  GET __fnos/read (missing) -> 404 OK")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/")
+                if "__fnos/widget.js" not in b or "__FNOS_PREFIX__" not in b or "__fnos/pick.js" not in b:
+                    failures.append("served page missing widget/pick tag / __FNOS_PREFIX__")
+                else:
+                    log("  page injection: widget + pick tag + __FNOS_PREFIX__ OK")
         finally:
             if shim_proc.poll() is None:
                 shim_proc.terminate()

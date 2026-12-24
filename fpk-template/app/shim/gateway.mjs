@@ -117,12 +117,16 @@ const ADAPTER =
 // 8791 端口入口不经过 shim，自然没有（widget.js 缺失时脚本 404，无副作用）。
 const WIDGET_TAG = `<script src="${PREFIX}/__fnos/widget.js" defer></script>`;
 
+// fnOS 文件选择器桥（pick.js 定义 window.__FNOS_PICK_DIR__）。非 defer：ADAPTER
+// 之后立即执行，先于 module bundle；UI 只在用户点击时调用，时序安全。
+const PICK_TAG = `<script src="${PREFIX}/__fnos/pick.js"></script>`;
+
 function injectAdapter(html) {
   const i = html.lastIndexOf('</head>');
-  if (i >= 0) return html.slice(0, i) + ADAPTER + WIDGET_TAG + html.slice(i);
+  if (i >= 0) return html.slice(0, i) + ADAPTER + PICK_TAG + WIDGET_TAG + html.slice(i);
   const j = html.indexOf('<body');
-  if (j >= 0) return html.slice(0, j) + ADAPTER + WIDGET_TAG + html.slice(j);
-  return ADAPTER + WIDGET_TAG + html;
+  if (j >= 0) return html.slice(0, j) + ADAPTER + PICK_TAG + WIDGET_TAG + html.slice(j);
+  return ADAPTER + PICK_TAG + WIDGET_TAG + html;
 }
 
 function decompress(buf, encoding) {
@@ -149,6 +153,9 @@ function decompress(buf, encoding) {
 //   POST /__fnos/storage/migrate   旧存储根迁移到新根（异步，202）
 //   GET  /__fnos/widget.js         面板脚本（ADAPTER 注入官方 UI）
 //   GET  /__fnos/sdk.js            @trimjs/web-app（build.py 内置；目录选择器授权）
+//   GET  /__fnos/pick.js           文件选择器桥（window.__FNOS_PICK_DIR__，UI 选夹入口）
+//   GET  /__fnos/ls?dir=<绝对路径> 列 NAS 目录（聊天「添加文件夹」附件）
+//   GET  /__fnos/read?file=<绝对路径> 读 NAS 单个文件（聊天附件，原始字节）
 //
 // 更新源（fpk 更新 feed）默认 github.com；可在应用内「更新源」改（写
 // $TRIM_PKGETC/update-source.json），部署级可用 STRATA_FNOS_UPDATE_FEED 覆盖。
@@ -157,6 +164,7 @@ function decompress(buf, encoding) {
 
 const SHIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WIDGET_FILE = path.join(SHIM_DIR, 'widget.js');
+const PICK_FILE = path.join(SHIM_DIR, 'pick.js');
 const SDK_FILE = path.join(SHIM_DIR, 'vendor', 'trim-sdk.js');
 
 const PKGTMP = process.env.TRIM_PKGTMP || path.join(os.tmpdir(), 'fn-strata-fnos');
@@ -842,6 +850,64 @@ async function handleFnos(req, res, sub, params) {
     res.writeHead(200, {
       'content-type': 'text/javascript; charset=utf-8',
       'content-length': Buffer.byteLength(body),
+      'cache-control': 'no-store',
+    });
+    return res.end(body);
+  }
+
+  if (route === 'GET /__fnos/pick.js') {
+    try {
+      const body = fs.readFileSync(PICK_FILE);
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'content-length': body.length,
+        'cache-control': 'no-store',
+      });
+      return res.end(body);
+    } catch { return json(res, 404, { error: 'pick.js missing' }); }
+  }
+
+  // NAS 目录列表（聊天「添加文件夹」）：lstat 不追符号链接；上限 1000 条，
+  // 与 host /api/local-models/browse 同口径。相对路径 400，不存在/非目录 404。
+  // absPath：NAS 上是 /vol1/...，smoke（Windows）上是 C:/...，都算绝对。
+  const absPath = (p) => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
+  if (route === 'GET /__fnos/ls') {
+    const sp = new URL(req.url, 'http://s').searchParams;
+    const dir = (sp.get('dir') || '').trim();
+    if (!dir || !absPath(dir)) return json(res, 400, { error: 'dir 必须是绝对路径' });
+    let dh;
+    try { dh = fs.opendirSync(dir); }
+    catch (e) { return json(res, 404, { error: `无法打开目录：${e.message}` }); }
+    const entries = [];
+    let truncated = false;
+    try {
+      for (let ent; (ent = dh.readSync()) !== null;) {
+        if (entries.length >= 1000) { truncated = true; break; }
+        const full = path.join(dir, ent.name);
+        let st;
+        try { st = fs.lstatSync(full); } catch { continue; }
+        entries.push({ name: ent.name, path: full, isDir: st.isDirectory(), bytes: st.size });
+      }
+    } finally { dh.closeSync(); }
+    const parent = dir === '/' ? null : path.dirname(dir.replace(/\/+$/, ''));
+    return json(res, 200, { dir, parent, entries, truncated });
+  }
+
+  // NAS 单文件（聊天附件）：原始字节、不缓存；>8MB → 413（composer 客户端
+  // 还有 64 个/256KB 上限）。相对路径 400，不存在/非普通文件 404。
+  if (route === 'GET /__fnos/read') {
+    const sp = new URL(req.url, 'http://s').searchParams;
+    const file = (sp.get('file') || '').trim();
+    if (!file || !absPath(file)) return json(res, 400, { error: 'file 必须是绝对路径' });
+    let st;
+    try { st = fs.lstatSync(file); } catch { return json(res, 404, { error: '文件不存在' }); }
+    if (!st.isFile()) return json(res, 404, { error: '不是普通文件' });
+    if (st.size > 8 * 1024 * 1024) return json(res, 413, { error: '文件大于 8 MB' });
+    let body;
+    try { body = fs.readFileSync(file); } catch { return json(res, 404, { error: '文件不存在' }); }
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': body.length,
       'cache-control': 'no-store',
     });
     return res.end(body);

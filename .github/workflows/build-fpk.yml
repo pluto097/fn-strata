@@ -119,7 +119,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           mkdir -p build
-          printf '%s\n' "Strata ${{ steps.target.outputs.version }} 官方源码打包；fnOS 应用内：更新检查/下载/安装、存储根目录自选与数据迁移。" > build/changelog.txt
+          printf '%s\n' "Strata ${{ steps.target.outputs.version }} 官方源码打包；fnOS 应用内：更新检查/下载/安装、存储根目录自选与数据迁移；飞牛文件选择器（模型文件夹、使用本地模型文件、聊天添加文件夹等入口）接入。" > build/changelog.txt
 
       - name: Build fpk
         if: steps.check.outputs.skip != 'true'

@@ -13,7 +13,7 @@
 | 运行用户 | 专用包用户 `fn-strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
 | GPU 授权 | `join-groups: ["video", "render"]` | fnOS FAQ 推荐方式（设备文件权限 + 附加组） |
 | 引擎/模型 | 不随 fpk 分发，首启在官方 UI 内下载 | fpk 体积、多显卡适配、官方更新链（feed 签名校验） |
-| 构件来源 | 源码模式：官方源码（git tag 钉定，host server 原样）+ UI 源码重建（`vite build --base=./`，零源码修改）+ nodejs.org 官方 Node（校验和取自 Strata 官方 `fetch-node.sh`）+ 官方 Control tar.gz（SHA-256） | 全管线 Windows 可跑；每个构件可独立校验；harness 不含（agent 功能按官方设计降级） |
+| 构件来源 | 源码模式：官方源码（git tag 钉定，host server 原样）+ UI 源码重建（`vite build --base=./` + 构建期 fnOS 补丁，官方 git 仓库零改动）+ nodejs.org 官方 Node（校验和取自 Strata 官方 `fetch-node.sh`）+ 官方 Control tar.gz（SHA-256） | 全管线 Windows 可跑；每个构件可独立校验；harness 不含（agent 功能按官方设计降级） |
 | 网关适配 | `app/shim/gateway.mjs`（零依赖 Node 反向代理） | 官方 UI 根路径构建与网关前缀冲突的桥接层，见 §7 |
 
 ## 2. 安装后的目录布局
@@ -128,7 +128,7 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 把 `/app/fn-strata/*` 转发到应用 socket 且**保留前缀**，根绝对路径的请求会绕过
 网关直接打到 NAS 根域 → 404。
 
-### 7.2 适配方案（零源码修改）
+### 7.2 适配方案（官方源码 + 构建期补丁）
 
 1. **UI 源码重建**：官方源码 + `vite build --base=./`（命令行参数，不改代码）。
    资源、动态 import、CSS url、favicon 全部变为相对路径，前缀安全。
@@ -392,3 +392,141 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 - **smoke**：删掉 masked `/api/updates/check` 断言；widget 断言新增
   `fnos-legacy-hidden` 不存在（防还原不全）。
 - **发布**：pins rev 3 → `0.2.40-3`。
+
+## 16. v10（0.2.41-1）：飞牛文件选择器接入（NAS 文件夹）
+
+所有需要「选文件夹」的入口统一接到飞牛 `@trimjs/web-app` SDK 的目录选择器；
+桥不可用时（直连 `:8791`、局域网页面、SDK 加载失败）自动回退官方输入路径
+对话框/原生文件夹选择，功能不降级。
+
+### 16.1 桥：`app/shim/pick.js`
+
+- 网关向页面注入 `<script src="{prefix}/__fnos/pick.js">`；该脚本按需加载
+  `{prefix}/sdk.js`（网关包装的官方 TrimApp SDK，vendor 缺失时 404 → 桥失效 →
+  回退），暴露全局：
+  `window.__FNOS_PICK_DIR__(opts) -> Promise<string|null>`，
+  `opts = { title?, directory? = true, accept? }`。
+- 目录模式调 `sdk.pickUserFile({ directory: true, title })`；**不传 `sidebarGroup`**
+  —— @trimjs/web-app 0.7.0 的 web 实现只允许省略或恰好 `['myFiles']`，传多个
+  直接返回 `code=1`（0.2.41-1 传了 3 个 group，结果所有选择器都被当成"取消"，
+  0.2.41-2 修正）。SDK 返回 `{code,msg,data}`：`code=0` 取 `data[0]` 的绝对 NAS
+  路径（`/vol1/...`）；`code=-1`（Cancelled）或空结果 → `null`；其它 code 或
+  异常 → reject `unavailable`，UI 侧落到官方回退。
+- 0.2.41-1 的 `postWithFolderFallback` 在 host 拒绝路径（400）后会静默重开
+  选择器；0.2.41-2 改为抛出该 400 让调用方显示原因。
+- host 端点全部原生接受 `{ path }` 类型路径（`/api/native/models-folder/*`、
+  `/api/skills/add`、`/api/workspaces*`、`/api/local-models`、
+  `/api/storage/models-directory`），SDK 返回的路径直接当作用户输入的路径提交。
+
+### 16.2 网关新路由（`gateway.mjs`）
+
+| 路由 | 行为 |
+| --- | --- |
+| `GET /__fnos/pick.js` | 桥脚本本体（no-store） |
+| `GET /__fnos/ls?dir=` | 目录列表：`opendir` + `lstat`（不追符号链接），相对路径 400，不存在/非目录 404，上限 1000 条 + `truncated`；返回 `{dir, parent, entries:[{name, path, isDir, bytes}], truncated}` |
+| `GET /__fnos/read?file=` | 单文件原始字节（octet-stream，no-store），>8MB 413，相对路径 400，不存在/非普通文件 404 |
+
+### 16.3 构建期 UI 补丁（`build.py::_patch_ui_for_fnos`，0.2.41-2 起 27 处，幂等）
+
+官方 git 源码不动；补丁在 `vite build` 前施加到克隆树（锚点缺失即构建失败，
+防上游漂移静默失效）：
+
+1. **`lib/folder-pick.ts`**（0.2.41-1 为 2 处，0.2.41-2 起 4 处）：
+   `postWithFolderFallback(url, title?)` 开头先试 `hasFnosPicker()` → SDK 选目录 →
+   `api.post(url, { path })`；host 400 直接抛出（调用方显示原因）；SDK 失败落回
+   官方流程。文件尾部新增 `__FNOS_PICK_DIR__` 全局声明、`hasFnosPicker`、
+   `fnosPick`、`fnosChooseFolder`（`null`=取消，`undefined`=无桥/失败）。
+2. **`screens/Skills.tsx`**（3 处）：「仅限 Strata 本机」的 hostname 门槛改为
+   `!hasFnosPicker() && !pageIsOnThisComputer(...)` —— 有桥时任何电脑都能选 NAS 目录；
+   `postWithFolderFallback` 传可读标题 `tr('Add skill')`。
+3. **`components/SettingsStorage.tsx`**（2 处）：旧版模型目录表单旁加「浏览 NAS 文件夹」
+   按钮（`fnosPick` → `setDirectory`）。
+4. **`components/LocalModelImport.tsx`**（2 处）：模型路径表单加「浏览 NAS」按钮
+   （选中即 `setPath` + 立即 `browse(dir)` 预览）。
+5. **`components/GuidedSetup.tsx`**（2 处）：引导设置「已有模型文件夹」加同款按钮。
+6. **`components/ComposerControls.tsx`**（3 处）：聊天「添加文件夹」→ SDK 选目录 →
+   `GET /__fnos/ls` 列目录 → 文本类（`textTypes` 扩展名）且 ≤256KB 的文件逐个
+   `GET /__fnos/read` 读成 `File`（上限 64 个，累计 ≤256KB）→ `addFilesLatest.current(files)`
+   进 composer；空文件夹提示、SDK 失效回退原生 `webkitdirectory`。
+7. **i18n**：`ui-en/ui-zh.json` 按内容幂等追加 4 条（Browse NAS folders /
+   Browse NAS / Choose a folder on the NAS / No text files found in that folder.），
+   下一个空闲 `uiNN` 序号，中英同 id。
+8. **0.2.41-2 新增的官方选夹按钮**：
+   - `components/ModelsFolderDialog.tsx`（2 处）：`pick('')` 先 `fnosChooseFolder(tr('Change folder'))`
+     → `path` 回家；取消静默、SDK 失败走原 host chooser（「更改文件夹」「Choose another folder」「重选」全走此函数）。
+   - `components/UseModelFiles.tsx`（3 处）：新增 `chooseFolder()`；「选择文件夹」不再 `check('')`。
+   - `components/NativeLocalModel.tsx`（3 处）：`CustomLocalModel` 同步处理。
+   - `lib/chat-folder.ts`（2 处）+ `lib/store.ts`（2 处）：`workspaces/pick` 传可读标题
+     （`Choose the folder this chat works in` / `Add a workspace folder`）；`pickWorkspace` 失败 toast。
+
+### 16.4 回退语义
+
+| 场景 | 行为 |
+| --- | --- |
+| fnOS 网关页面 + SDK 可用 | 全部入口走飞牛目录选择器 |
+| 直连 `:8791` / 局域网 / vendor 缺失 | `__FNOS_PICK_DIR__` 不存在或 reject → 官方输入路径对话框（模型目录/技能/引导/本地导入）或原生 `webkitdirectory`（聊天） |
+| 用户取消选择器 | `null` → 表单保持原值，不提交 |
+| host 拒绝路径（400） | 调用方显示 host 的 400 原因，可再点按钮重选（0.2.41-1 曾静默重开选择器） |
+
+### 16.5 smoke 新增断言
+
+`GET /__fnos/pick.js` 200 且含 `__FNOS_PICK_DIR__`/`pickUserFile`；注入页面含
+pick.js 标签；`ls`/`read` 往返（建 `hello.txt` → 列出 → 读回原文）；相对路径 400、
+不存在 404。
+
+### 16.6 版本
+
+Strata 0.2.40 → **0.2.41**（上游 2026-12-23 发布）；pins `rev_for = "0.2.41"`,
+`rev = "1"` → fpk **0.2.41-1**。
+
+## 17. v11（0.2.41-2）：修好飞牛选择器 + 补上「更改文件夹 / 选择文件夹」
+
+用户实测 0.2.41-1 两处按钮仍走 host 的系统对话框（报「没有找到文件夹选择器」）。
+复核还发现 0.2.41-1 的桥本身就有阻断级 bug，所以当时**所有** fnOS 选夹入口
+其实都没成功。
+
+- **根因 1（阻断级）**：`pick.js`、`widget.js` 给 `sdk.pickUserFile` 传
+  `sidebarGroup: ['myFiles','storage','external']`。vendored `@trimjs/web-app@0.7.0`
+  的 web `pickUserFile` 只接受省略或恰好 `['myFiles']`，否则同步抛
+  「Extension authorization picker currently supports single selection in myFiles only」，
+  并被包成 `{code:1,msg,data:[]}` **resolve** 回来。`pick.js` 只看 `resp.data[0]`
+  → 当成用户取消（静默无反应）；`widget.js` 的 `chooseDir` 同样得到空数据
+  →「已取消」。
+- **根因 2**：`pick.js` 不检查 `resp.code`，SDK 业务失败都当取消、不回退手输。
+  `widget.js` 也一样。
+- **根因 3**：两处官方按钮没打补丁 —— 设置→储存→模型文件夹的「更改文件夹」在
+  `ModelsFolderDialog.tsx` 的 `ModelsFolderCard`（旧补丁只改 `SettingsStorage`
+  的旧版表单，fnOS 上 `hasNativeFolderCard` 为真、旧表单不渲染）；
+  模型→使用本地模型文件→使用我已有的模型文件 的「选择文件夹」在
+  `UseModelFiles.tsx`（同型 `NativeLocalModel.tsx` 的 `CustomLocalModel` 也是）。
+- **根因 4**：`postWithFolderFallback` 选完路径后收到 400 会静默重开选择器；
+  picker 标题是 API URL（`/api/skills/add — fn-strata`）；`pickWorkspace` 失败
+  会成 unhandled rejection。
+
+### 修法
+
+- `pick.js`：目录请求改为 `{ directory: true }`（**去 `sidebarGroup`**）；解析
+  `{code,msg,data}`：`code=0`→`data[0]`，`code=-1`/cancel→`null`，其它→reject
+  `unavailable`（上层回退官方流程）。`widget.js::chooseDir` 同样去 sidebarGroup
+  并按 code 分类：取消→`onCancel()`，其它错误→`manual()` 手输。
+- `build.py` 补丁 13 → 27：
+  - `postWithFolderFallback(url, title?)`：只试一次 fnosPick；成功→
+    `api.post(url,{path})`，取消→`{cancelled:true}`，SDK 失败→落回官方流程；
+    host 400 直接抛给调用方显示原因（不再循环）。新增 `tr` import 与
+    `fnosChooseFolder(title?)`（`null`=取消、`undefined`=无桥/失败）。
+  - `ModelsFolderDialog.tsx`：`pick('')` 先 `fnosChooseFolder(tr('Change folder'))`
+    再走原 `pick(path)`；所有「更改文件夹 / Choose another folder / 重选」都经过它。
+  - `UseModelFiles.tsx`、`NativeLocalModel.tsx`：新增 `chooseFolder()`（`pending`
+    包住 SDK 等待，防连点），原「Choose folder」按钮改为调用它 → `check(dir)`。
+  - `lib/chat-folder.ts`、`lib/store.ts` 的 `postWithFolderFallback` 调用传可读
+    标题（`tr('Add skill')` / `tr('Choose the folder this chat works in')` /
+    `tr('Add a workspace folder')`）；`pickWorkspace` 失败 toast。
+  - `ComposerControls.tsx` 的 fnOS 预读按累计字节 ≤256KB 提前跳过（与 `addFiles`
+    的总量上限一致）。
+- **验证**：干净源码重打后 `fnOS UI patches: 27/27 applied`，再跑一次 `0/27`
+  （幂等）；`tsc --noEmit` exit 0；smoke 全过；一次性 Playwright 脚本
+  （`build/tmp/ui-test-v10.mjs`，mock `window.TrimApp.pickUserFile` 复刻 0.7.0 的
+  sidebarGroup 校验与 `{code,msg,data}` 返回）验证：设置→储存「更改文件夹」与
+  `#/models/local`「选择文件夹」都调用 SDK 且 `POST .../plan` / `.../files/scan`
+  的 body.path 是所选目录；取消不发请求；code=1 回退官方流程。
+- **版本**：pins `rev = "2"`（`rev_for = "0.2.41"`）→ fpk **0.2.41-2**。

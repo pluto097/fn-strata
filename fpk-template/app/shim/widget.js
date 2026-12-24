@@ -563,11 +563,19 @@
       catch (e) { manual(); return; }
       var p;
       try {
-        p = sdk.pickUserFile({ directory: true, sidebarGroup: ['myFiles', 'storage', 'external'] });
+        // @trimjs/web-app 0.7.0 的 web pickUserFile 要求 sidebarGroup 省略或恰为 ['myFiles']；
+        // 不传用默认（此前传 3 个 group → code=1 → 被当成「已取消」）。
+        p = sdk.pickUserFile({ directory: true });
       } catch (e) { manual(); return; }
       if (!p || typeof p.then !== 'function') { manual(); return; }
       p.then(function (resp) {
-        var dir = resp && resp.data && resp.data[0];
+        // SDK 返回 {code,msg,data}：0=成功、-1=取消、其余=真实错误 → 手输回退。
+        if (resp && typeof resp.code === 'number' && resp.code !== 0) {
+          if (resp.code === -1 || /^cancel/i.test(String(resp.msg || ''))) { if (onCancel) onCancel(); return; }
+          manual(); return;
+        }
+        var list = Array.isArray(resp) ? resp : resp && resp.data;
+        var dir = Array.isArray(list) ? list[0] : (list && typeof list === 'object' ? list.path : null);
         if (!dir) { if (onCancel) onCancel(); return; }
         onDir(dir);
       }).catch(function () { manual(); });
