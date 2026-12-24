@@ -1,7 +1,7 @@
 appname=fn-strata
 version=0.0.0
 display_name=Strata
-desc=在 NAS 上本地运行大模型：聊天、模型库、引擎管理与 OpenAI 兼容 API。基于 Strata 官方构件。
+desc=在 NAS 上本地运行大模型：聊天、模型库、引擎管理与 OpenAI 兼容 API。基于 Strata 官方构件。第三方打包，非Strata官方发行版本。
 maintainer=pluto097
 maintainer_url=https://github.com/pluto097/fn-strata
 source=thirdparty
