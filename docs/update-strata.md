@@ -20,7 +20,7 @@ python tools/fpk-build/build.py --smoke
 
 **版本号规则**：新 Strata 版本默认就是**纯 Strata 版本号**（如 0.2.36 → `fn-strata-0.2.36.fpk`，无 `-8`/`-1` 后缀）。
 只有同一 Strata 版本需要重新打包（模板/脚本改动）时才用修订后缀 `-<rev>`：`pins.toml` 的
-`[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=1、rev_for=0.2.40 → 0.2.40-1）；上游发新版
+`[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=2、rev_for=0.2.40 → 0.2.40-2）；上游发新版
 （0.2.41）时自动回到 0。同版本重建：把 `rev` 加 1，或 workflow 手动填 `rev`，或命令行 `--rev N`。
 
 管线自动完成（全平台，Windows 本机即可）：
@@ -66,11 +66,11 @@ python tools/fpk-build/build.py --smoke
 
 ```json
 {
-  "fpk_version": "0.2.40-1",
+  "fpk_version": "0.2.40-2",
   "strata_version": "0.2.40",
-  "tag": "fn-strata-0.2.40-1",
-  "filename": "fn-strata-0.2.40-1.fpk",
-  "url": "https://github.com/pluto097/fn-strata/releases/download/fn-strata-0.2.40-1/fn-strata-0.2.40-1.fpk",
+  "tag": "fn-strata-0.2.40-2",
+  "filename": "fn-strata-0.2.40-2.fpk",
+  "url": "https://github.com/pluto097/fn-strata/releases/download/fn-strata-0.2.40-2/fn-strata-0.2.40-2.fpk",
   "sha256": "<fpk 的 sha256>",
   "changelog": "<与 manifest changelog= 同源的一行说明>",
   "published_at": "2026-12-23T00:00:00Z"
@@ -83,9 +83,13 @@ python tools/fpk-build/build.py --smoke
   （默认 github.com，可一键恢复默认）。部署级可用 `STRATA_FNOS_UPDATE_FEED` 覆盖；
   **不要用 `STRATA_UPDATE_FEED`**——上游 host 的 Control 运行时把它当官方 Control/引擎
   feed 的 `--feed`。
-- 安装链：下载（流式 + SHA-256）→ `sudo -n appcenter-cli install-fpk`（sudoers 在
-  install/upgrade 回调预配）；sha256 不符拒装。细节见
-  [docs/fnos-integration.md](fnos-integration.md) §7.5/§12/§13。
+- 下载链（v8）：面板「检查应用更新…」→ 有新版点「下载安装包」；首次下载先选保存
+  目录（之后沿用，可在「存储位置」→「下载目录…」改），流式下载 + SHA-256 校验后
+  存到该目录；下载完显示完整路径，再到 fnOS 应用中心 → 手动安装 选择该文件。
+  「前往 Releases」按钮可新开窗口打开本仓库 releases 页。
+  旧版 0.2.40-1 面板的「安装更新」（`appcenter-cli`，`POST /__fnos/update/install`）
+  保留作升级过渡（legacy，新面板不调用）；细节见
+  [docs/fnos-integration.md](fnos-integration.md) §7.5/§14。
 - 原应用「设置 → 关于 → 更新」区块在网关入口下已被隐藏（`/api/updates/check`
   由网关直接应答 `current`），应用更新只走本 feed。
 

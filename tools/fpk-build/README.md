@@ -78,7 +78,7 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 `x.y.z`。曾因 `STRATA_APP_VERSION="0.2.35\r"` 让 Control 的 `app_version_key()` 抛
 FeedError → `update --check` 恒 exit 5 → 引擎下载列表读不出、检查更新失败。
 
-**v6 (0.2.35-9) 要点**：应用内面板（网关 `__fnos` 路由：更新检查/下载/安装、
+**v6 (0.2.35-9) 要点**：应用内面板（网关 `__fnos` 路由：更新检查/下载（v8 起只保留检查 + 下载安装包）/
 存储根目录自选与迁移、目录选择 SDK `@trimjs/web-app@0.7.0` 内置为
 `app/shim/vendor/trim-sdk.js`，失败仅警告）；`cmd/main` 存储根取 `STRATA_STORAGE_DIR`
 （默认数据共享卷），导出 `STRATA_STORAGE_ROOT`/XDG_DATA_HOME/`STRATA_WORKSPACE`/
@@ -99,6 +99,17 @@ skip」永远不会补）；pins 改 `rev_for=0.2.40, rev=1` 重新发布 0.2.40
 `STRATA_FNOS_UPDATE_FEED`（避免与上游 Control 的 `STRATA_UPDATE_FEED` 撞名），base
 模式下 feed 下载地址按镜像改写。smoke 新增：屏蔽 check、source roundtrip、widget 菜单
 标记，并隔离 `TRIM_PKGETC/VAR/TMP`。详见 `docs/fnos-integration.md` §13。
+
+**v8 (0.2.40-2) 要点**：修 `POST /__fnos/storage` 只带 `{restart:true}` 时被 400
+「没有要写入的目录」挡掉（先于 restart 分支的 keys 检查）→ 只有 `!hasKeys && !body.restart`
+才 400。更新面板只保留 检查更新 / 下载安装包 / 前往 Releases：移除「安装更新」按钮
+（`POST /__fnos/update/install` 与 sudoers `install-fpk` 留作 0.2.40-1 旧面板升级
+legacy）。下载目录 `$TRIM_PKGETC/update-download.json` + `POST /__fnos/update/download-dir`
++ `GET storage`/`update` 的 `downloadDir`；未设置时下载回 `409 code=no_download_dir`；
+首次「下载安装包」弹目录选择器（SDK/prompt）→ 保存 → 立即下载；`startDownload` 落该
+目录（`path.basename`），state 增 `dir`；`GET update` 增 `releasesUrl`（base 型镜像 →
+`<base>/pluto097/fn-strata/releases`）供「前往 Releases」按钮；`checkDir` 改
+`path.isAbsolute`。smoke 增 restart-only 200、downloadDir、releasesUrl、legacy install。详见 `docs/fnos-integration.md` §14。
 
 ## 历史说明
 

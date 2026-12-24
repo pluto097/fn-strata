@@ -166,13 +166,21 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
 `aria-label` 与 `.nav__more` 按钮相同）里注入两项——「检查应用更新…」和
 「存储位置…」，各打开一个居中对话框（遮罩 + ×/Esc 关闭）。
 
-- **更新检查 / 下载 / 安装**：`GET /__fnos/update` 读本仓库 Release 的更新 feed
+- **更新检查 / 下载安装包**：`GET /__fnos/update` 读本仓库 Release 的更新 feed
   （默认 `https://github.com/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`，
-  6 小时缓存，`force=1` 立即刷新）；`POST /__fnos/update/download` 流式下载到
-  `$TRIM_PKGTMP/updates/` 并计算 SHA-256（`.part` 落盘完成后改名）；
-  `POST /__fnos/update/install` 校验 sha256 后 `sudo -n appcenter-cli install-fpk`
-  （detached，立即返回 installing；sudoers 在 install/upgrade 回调预配，见 §9.6），
-  不可用时返回手动安装指引。状态与日志：`update-state.json` / `update.log`。
+  6 小时缓存，`force=1` 立即刷新）；`POST /__fnos/update/download` 流式下载到所选
+  下载目录并计算 SHA-256（`.part` 落盘完成后改名）。v8 起新面板不再提供应用内一键
+  安装：下载完只显示文件完整路径与「fnOS 应用中心 → 手动安装 → 选择该文件」指引。
+  `POST /__fnos/update/install` 仅保留给 0.2.40-1 旧 widget 升级过渡（legacy，见 §14）。
+  状态：`update-state.json`。
+- **下载目录（v8）**：`POST /__fnos/update/download-dir {dir}` 写
+  `$TRIM_PKGETC/update-download.json`（空=清空）；未设置时 `/update/download` 返回
+  `409 {code:'no_download_dir'}`。面板首次点「下载安装包」先弹目录选择器（fnOS SDK，
+  失败退化手工输入）→ 保存 → 立即下载；之后沿用该目录。`GET /__fnos/storage` /
+  `GET /__fnos/update` 的 `downloadDir` 显示当前值，「存储位置」里的「下载目录…」可改。
+- **前往 Releases（v8）**：`GET /__fnos/update` 返回 `releasesUrl`（默认
+  `https://github.com/pluto097/fn-strata/releases`；base 型镜像源 →
+  `<base>/pluto097/fn-strata/releases`），面板按钮新开窗口打开。
 - **更新源（镜像站）**：默认 `https://github.com`。可在更新对话框的「更新源」里填
   base 地址（与 GitHub 同构路径）或完整 feed URL（`.json` 结尾）→
   `POST /__fnos/update/source` 保存到 `$TRIM_PKGETC/update-source.json`（空值=恢复
@@ -191,6 +199,8 @@ Strata 引擎需要锁定内存（官方 Docker 使用 `--ulimit memlock=-1:-1`�
   （逐行原子重写），best-effort 同步 host 的模型目录注册，可选触发应用重启；
   `POST /__fnos/storage/migrate` 把旧存储根下 `strata-data` / `workspace` / `models`
   迁到新根（同卷 `rename`、跨卷复制 + 大小校验后删源），进度见 `migrate-state.json`。
+  v8 修复：只带 `{restart:true}` 的 `POST /__fnos/storage` 也接受（此前被
+  「没有要写入的目录」400 挡掉，导致选完目录点「保存并重启」失败）。
 - `GET /__fnos/widget.js`（面板脚本）、`GET /__fnos/sdk.js`（目录选择 SDK 包成
   经典脚本，未内置时返回 404 JSON）。
 
@@ -239,9 +249,9 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   而 fpk 里没有 Tauri shell 更新桥（`appUpdater=null`），点更新只会更新 Control/引擎，装不了 app → 提示永远在。
 - 修复：`cmd/main` 的 `STRATA_APP_VERSION` 改取 `PAYLOAD-VERSION` 的 `strata_version`（0.2.35）→ 状态 current，提示消失。
 - **应用本体更新走 fnOS 应用中心（安装新 fpk）或侧栏「更多」→「检查应用更新…」**
-  （v6：读本仓库 Release feed，SHA-256 校验后下载新 fpk 并一键安装，见 §7.5/§12）；
-  v7 起原「设置 → 关于 → 更新」区块与侧栏更新按钮已隐藏、`/api/updates/check`
-  由网关屏蔽，官方提示不会再出现。
+  （读本仓库 Release feed，SHA-256 校验后下载安装包；v8 起下载完到 fnOS 应用中心 →
+  手动安装 选择该文件，见 §7.5/§14）；v7 起原「设置 → 关于 → 更新」区块与侧栏更新
+  按钮已隐藏，`/api/updates/check` 由网关屏蔽，官方提示不会再出现。
 
 ### 9.4 UI 图标不显示 / 按钮排版错乱
 
@@ -254,13 +264,15 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 - 来源：官方 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512×512 RGBA 圆角透明底；sha256 3b26050b…）。
 - Pillow LANCZOS 生成 `ICON.PNG`（64×64，规范要求；旧模板是 512）、`ICON_256.PNG`（256×256）、`app/ui/images/icon_64.png`、`icon_256.png`。
 
-### 9.6 应用内更新安装的 sudoers（v6）
+### 9.6 重启/安装的 sudoers（v6；v8 起只用于重启 + legacy 安装）
 
 - `install_callback` / `upgrade_callback` 探测 `appcenter-cli` 后写
   `/etc/sudoers.d/90-fn-strata-appcenter`：包用户可 `sudo -n` 免密执行
   `appcenter-cli install-fpk|stop|start|restart fn-strata`；探测结果与 cli 路径写入
   `$TRIM_PKGETC/update.conf`（网关读取）。
-- sudoers 写失败（如非 root 安装）时应用内安装退化为返回手动安装指引，不崩。
+- 用途：存储目录/迁移后的「重启 Strata」用 `stop/start`；`install-fpk` 是 v6 应用内
+  一键安装的遗留权限，v8 起新面板不再调用（只给旧 0.2.40-1 widget 的升级过渡）。
+- sudoers 写失败（如非 root 安装）时重启失败退化为提示手动重启（`restart:'none'`），不崩。
 
 ## 10. v5 (0.2.35-7) 修复：`STRATA_APP_VERSION` 末尾的 `\r`
 
@@ -335,3 +347,28 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
   widget 隐藏「设置 → 关于 → 更新」整块与 `.nav-update-btn`，清旧检查缓存。
 - **未做**：「feed 404 时改从 GitHub API 拼一个 feed」的兜底——会把未含 v7 的旧 fpk
   当更新推给用户；feed 与 fpk 必须同一次构建产出。
+
+## 14. v8（0.2.40-2）：修「保存并重启」失败；只检查 + 下载安装包；下载目录；Releases 按钮
+
+- **「重启失败：没有要写入的目录」根因**：`POST /__fnos/storage` 在进入 `restart`
+  分支前先要求有目录键（`if (!Object.keys(keys).length) return 400 ...`）；而「保存并
+  重启」只发 `{restart:true}`（目录已在选完时逐个 `saveDir` 写入），于是必中 400。
+  迁移后的「重启使新目录生效」同理。修复：只有 `!hasKeys && !body.restart` 才 400；
+  `envWrite` / host 模型目录同步只在有 keys 时做；restart-only 返回
+  `restart:'started'` 或 `'none'`。
+- **面板只保留：检查更新、下载安装包、前往 Releases**。删掉「安装更新」按钮（旧
+  `POST /__fnos/update/install` 与 sudoers install-fpk 权限保留作 legacy 过渡，新面板
+  不调用）。下载完成显示 `已下载安装包：… / 保存位置：…` 与手动安装指引。
+- **下载目录**：`$TRIM_PKGETC/update-download.json {"dir":"..."}`；新路由
+  `POST /__fnos/update/download-dir`；`GET /__fnos/storage` / `update` 返回
+  `downloadDir`；未设置时 `POST /__fnos/update/download` →
+  `409 {code:'no_download_dir'}`。面板首次点「下载安装包」先弹目录选择器 → 保存 →
+  立即下载；之后沿用。「存储位置」里有「下载目录…」按钮可改。`startDownload` 用
+  `path.basename(filename)` 落到该目录（旧 `$TRIM_PKGTMP/updates` 不再使用），
+  state 增 `dir`。
+- **Releases 按钮**：`GET /__fnos/update` 增 `releasesUrl`；面板「前往 Releases」新开
+  窗口打开。
+- **兼容**：0.2.40-1 旧面板的「检查更新 → 下载更新 → 安装更新」仍可用（legacy install
+  路由未删），升级到 0.2.40-2 后才是新界面。
+- **smoke**：`POST storage {restart:true}` 200、downloadDir 默认空 / 下载 409
+  `no_download_dir` / 设置与清空 / 相对路径 400 / `releasesUrl` / legacy install 可达。

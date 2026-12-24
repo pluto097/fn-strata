@@ -1348,6 +1348,66 @@ def stage_smoke(ctx: dict) -> None:
                     failures.append(f"GET __fnos/storage -> {st}")
                 else:
                     log("  GET __fnos/storage -> 200 OK")
+
+                # --- 回归：只带 restart 的 POST storage 不能被「没有要写入的目录」400 挡 ---
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/storage", {"restart": True})
+                if st != 200:
+                    failures.append(f"storage restart-only expected 200, got {st}: {b[:160]}")
+                else:
+                    log("  POST __fnos/storage {restart:true} -> 200 OK (restart-only)")
+
+                # --- 下载目录：未设置时拒绝下载 / 设置 / 读出 / 非法拒绝 / 清空 ---
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/download",
+                                   {"url": "http://127.0.0.1:1/x.fpk"})
+                if st != 409 or "no_download_dir" not in b:
+                    failures.append(f"update/download without downloadDir expected 409 no_download_dir, got {st}")
+                else:
+                    log("  POST __fnos/update/download (no dir) -> 409 no_download_dir OK")
+                dl_dir = str(smoke_tmp / "downloads")
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/download-dir", {"dir": dl_dir})
+                if st != 200:
+                    failures.append(f"update/download-dir set -> {st}: {b[:160]}")
+                else:
+                    log("  POST __fnos/update/download-dir -> 200 OK")
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/storage")
+                try:
+                    stj = json.loads(b)
+                except ValueError:
+                    stj = {}
+                if st != 200 or stj.get("downloadDir") != dl_dir:
+                    failures.append(f"storage did not show configured downloadDir: {stj.get('downloadDir')!r}")
+                else:
+                    log("  GET __fnos/storage shows downloadDir OK")
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/download-dir",
+                                   {"dir": "relative/path"})
+                if st != 400:
+                    failures.append(f"update/download-dir relative expected 400, got {st}")
+                else:
+                    log("  POST __fnos/update/download-dir (relative) -> 400 OK")
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/download-dir", {"dir": ""})
+                try:
+                    dj = json.loads(b)
+                except ValueError:
+                    dj = {}
+                if st != 200 or dj.get("downloadDir") != "":
+                    failures.append(f"update/download-dir clear -> {st}")
+                else:
+                    log("  POST __fnos/update/download-dir (clear) -> 200 OK")
+
+                st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/update")
+                try:
+                    uj = json.loads(b)
+                except ValueError:
+                    uj = {}
+                if uj.get("releasesUrl") != "https://github.com/pluto097/fn-strata/releases":
+                    failures.append(f"update releasesUrl missing: {uj.get('releasesUrl')!r}")
+                else:
+                    log("  GET __fnos/update releasesUrl OK")
+                st, b = _post_json(GATEWAY_PREFIX + "/__fnos/update/install", {})
+                if st == 404:
+                    failures.append("legacy POST __fnos/update/install should stay reachable")
+                else:
+                    log(f"  POST __fnos/update/install (legacy) -> {st} (reachable)")
                 st, b = _raw("GET", GATEWAY_PREFIX + "/__fnos/widget.js")
                 if st != 200 or "data-fnos-menu-item" not in b or "nav__more" not in b:
                     failures.append(f"GET __fnos/widget.js -> {st} (widget missing menu integration?)")

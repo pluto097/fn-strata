@@ -139,10 +139,11 @@ function decompress(buf, encoding) {
 // --------------------------------------------------------------------------
 // 路由（除 widget.js/sdk.js 外全部 JSON）：
 //   GET  /__fnos/update            检查新 fpk（本仓库 Release feed，6 小时缓存）
-//   POST /__fnos/update/download   下载新 fpk 到 $TRIM_PKGTMP/updates/（异步，202）
+//   POST /__fnos/update/download   下载新 fpk 到所选下载目录（异步，202）
 //   GET  /__fnos/update/status     下载进度 / sha256 校验结果
-//   POST /__fnos/update/install    校验 sha256 后 appcenter-cli install-fpk（sudoers 免密）
+//   POST /__fnos/update/install    legacy：v8 新面板不再调用，仅旧 widget 升级过渡
 //   POST /__fnos/update/source     设置/重置自定义更新源（镜像站，默认 github.com）
+//   POST /__fnos/update/download-dir 更新安装包下载目录（首次下载时选，存储位置里可改）
 //   GET  /__fnos/storage           当前存储目录 + host 生效模型目录 + 迁移进度
 //   POST /__fnos/storage           写存储键到 strata.env（可选：切换 host 模型目录 / 重启）
 //   POST /__fnos/storage/migrate   旧存储根迁移到新根（异步，202）
@@ -161,7 +162,6 @@ const SDK_FILE = path.join(SHIM_DIR, 'vendor', 'trim-sdk.js');
 const PKGTMP = process.env.TRIM_PKGTMP || path.join(os.tmpdir(), 'fn-strata-fnos');
 const PKGVAR = process.env.TRIM_PKGVAR || PKGTMP;
 const PKGETC = process.env.TRIM_PKGETC || path.join(os.tmpdir(), 'fn-strata-fnos-etc');
-const UPDATES_DIR = path.join(PKGTMP, 'updates');
 const UPDATE_CACHE_FILE = path.join(PKGTMP, 'update-cache.json');
 const UPDATE_STATE_FILE = path.join(PKGTMP, 'update-state.json');
 const MIGRATE_STATE_FILE = path.join(PKGTMP, 'migrate-state.json');
@@ -169,6 +169,7 @@ const UPDATE_LOG = path.join(PKGVAR, 'update.log');
 const UPDATE_CONF_FILE = path.join(PKGETC, 'update.conf');
 const ENV_FILE = path.join(PKGETC, 'strata.env');
 const UPDATE_SOURCE_FILE = path.join(PKGETC, 'update-source.json');
+const UPDATE_DOWNLOAD_FILE = path.join(PKGETC, 'update-download.json');
 const FEED_ENV = 'STRATA_FNOS_UPDATE_FEED';
 const DEFAULT_UPDATE_BASE = 'https://github.com';
 const DEFAULT_FEED_URL = `${DEFAULT_UPDATE_BASE}/pluto097/fn-strata/releases/latest/download/fn-strata-update.json`;
@@ -272,6 +273,31 @@ function mirrorDownloadUrl(url, src) {
     return src.base.replace(/\/+$/, '') + u.pathname + u.search + u.hash;
   }
   return u.toString();
+}
+
+// --- 更新安装包下载目录（首次下载时选择；可在「存储位置」里改）---
+function readDownloadDir() {
+  try {
+    const j = JSON.parse(fs.readFileSync(UPDATE_DOWNLOAD_FILE, 'utf8'));
+    const d = j && typeof j.dir === 'string' ? j.dir.trim() : '';
+    return d && path.isAbsolute(d) ? d : '';
+  } catch { return ''; }
+}
+
+function writeDownloadDir(dir) {
+  fs.mkdirSync(PKGETC, { recursive: true });
+  const tmp = UPDATE_DOWNLOAD_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify({ dir }, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, UPDATE_DOWNLOAD_FILE);
+}
+
+// 「前往 Releases」按钮的地址：base 型镜像走同构路径，其余回 GitHub。
+function releasesUrlFor(src) {
+  const s = src || currentUpdateSource();
+  if (s.isBase && s.base && s.base !== DEFAULT_UPDATE_BASE) {
+    return `${s.base.replace(/\/+$/, '')}/pluto097/fn-strata/releases`;
+  }
+  return 'https://github.com/pluto097/fn-strata/releases';
 }
 
 function readBody(req, limit = 64 * 1024) {
@@ -386,7 +412,7 @@ function envWrite(keys) {
 }
 
 function checkDir(p, label) {
-  if (!p || typeof p !== 'string' || !p.startsWith('/')) {
+  if (!p || typeof p !== 'string' || !path.isAbsolute(p)) {
     throw new Error(`${label}: 必须是绝对路径`);
   }
   fs.mkdirSync(p, { recursive: true });
@@ -405,18 +431,24 @@ let downloadRunning = false;
 async function startDownload(info) {
   downloadRunning = true;
   const { url, sha256, filename, version } = info;
-  const finalPath = path.join(UPDATES_DIR,
-    filename || `fn-strata-${version || 'update'}.fpk`);
+  const downloadDir = info.dir || readDownloadDir();
+  if (!downloadDir) {
+    downloadRunning = false;
+    throw new Error('尚未选择下载目录');
+  }
+  // feed 的 filename 只当文件名用（basename），防路径穿越
+  const finalPath = path.join(downloadDir,
+    path.basename(filename || `fn-strata-${version || 'update'}.fpk`));
   const state = {
     status: 'downloading', url, filename: path.basename(finalPath),
-    path: finalPath, sha256: sha256 || null, sha256ok: null,
+    dir: downloadDir, path: finalPath, sha256: sha256 || null, sha256ok: null,
     received: 0, total: 0, startedAt: Date.now(),
   };
   writeJsonFile(UPDATE_STATE_FILE, state);
   const hash = crypto.createHash('sha256');
   let lastTick = 0;
   try {
-    fs.mkdirSync(UPDATES_DIR, { recursive: true });
+    fs.mkdirSync(downloadDir, { recursive: true });
     const resp = await fetch(url, { redirect: 'follow' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     state.total = Number(resp.headers.get('content-length') || 0);
@@ -565,6 +597,7 @@ async function handleFnos(req, res, sub, params) {
     const out = {
       current, feedUrl: src.feedUrl, defaultFeedUrl: DEFAULT_FEED_URL,
       source: { value: src.value, kind: src.kind, feedUrl: src.feedUrl }, cached,
+      downloadDir: readDownloadDir(), releasesUrl: releasesUrlFor(src),
     };
     if (feed) {
       out.latest = feed.fpk_version;
@@ -609,11 +642,37 @@ async function handleFnos(req, res, sub, params) {
     });
   }
 
+  // 更新安装包下载目录（首次下载时由面板提示选择；可在「存储位置」改）。
+  // 空 dir = 清空设置（回到「未设置」）。
+  if (route === 'POST /__fnos/update/download-dir') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); }
+    catch { return json(res, 400, { error: 'bad json body' }); }
+    const raw = typeof body.dir === 'string' ? body.dir.trim() : '';
+    try {
+      if (raw) {
+        const dir = checkDir(raw, 'downloadDir');
+        writeDownloadDir(dir);
+        return json(res, 200, { ok: true, downloadDir: dir });
+      }
+      try { fs.rmSync(UPDATE_DOWNLOAD_FILE, { force: true }); } catch { /* 无文件 */ }
+      return json(res, 200, { ok: true, downloadDir: '' });
+    } catch (e) {
+      return json(res, 400, { error: String((e && e.message) || e) });
+    }
+  }
+
   if (route === 'POST /__fnos/update/download') {
     if (downloadRunning) return json(res, 409, { error: '已有下载在进行中' });
     let info = {};
     try { info = JSON.parse((await readBody(req)) || '{}'); }
     catch { return json(res, 400, { error: 'bad json body' }); }
+    const downloadDir = readDownloadDir();
+    if (!downloadDir) {
+      return json(res, 409, {
+        error: '尚未选择下载目录（首次下载请先选择）', code: 'no_download_dir',
+      });
+    }
     const src = currentUpdateSource();
     if (!info.url) {
       try {
@@ -674,6 +733,7 @@ async function handleFnos(req, res, sub, params) {
       modelsDir: process.env.STRATA_MODELS_DIR || null,
       hostModelsDir: await hostModelsDir(),
       sdkAvailable: fs.existsSync(SDK_FILE),
+      downloadDir: readDownloadDir(),
       appcenter: { cli: conf.APPCENTER_CLI || null, sudoers: conf.SUDOERS_OK === '1' },
       migrate: readJsonFile(MIGRATE_STATE_FILE, null),
       update: readJsonFile(UPDATE_STATE_FILE, null),
@@ -691,28 +751,33 @@ async function handleFnos(req, res, sub, params) {
       if (body.dataDir) keys.STRATA_DATA_DIR = checkDir(body.dataDir, 'dataDir');
       if (body.workspaceDir) keys.STRATA_WORKSPACE = checkDir(body.workspaceDir, 'workspaceDir');
       if (body.modelsDir) keys.STRATA_MODELS_DIR = checkDir(body.modelsDir, 'modelsDir');
-      if (!Object.keys(keys).length) return json(res, 400, { error: '没有要写入的目录' });
-      envWrite(keys);
-      // 模型目录：同步调用 host 官方接口（state.modelsDir 优先于环境变量），
-      // 否则冷启动后 host 仍按旧目录加载模型，界面看起来"没生效"。
-      if (keys.STRATA_MODELS_DIR) {
-        hostApi.attempted = true;
-        try {
-          const token = await hostToken();
-          if (!token) {
-            hostApi.error = 'host token 不可用（host 未启动？）';
-          } else {
-            const resp = await fetch(
-              `http://${TARGET_HOST}:${TARGET_PORT}/api/storage/models-directory`, {
-                method: 'POST',
-                headers: { ...hostHeaders(token), 'content-type': 'application/json' },
-                body: JSON.stringify({ directory: keys.STRATA_MODELS_DIR, unload: true }),
-                signal: AbortSignal.timeout(30_000),
-              });
-            hostApi.status = resp.status;
-            if (!resp.ok) hostApi.error = (await resp.text()).slice(0, 200);
-          }
-        } catch (e) { hostApi.error = String((e && e.message) || e); }
+      const hasKeys = Object.keys(keys).length > 0;
+      // 只重启（选完目录后点「保存并重启」）时 body 只有 restart、没有新目录可写：
+      // 必须允许过去，否则会误报「没有要写入的目录」。
+      if (!hasKeys && !body.restart) return json(res, 400, { error: '没有要写入的目录' });
+      if (hasKeys) {
+        envWrite(keys);
+        // 模型目录：同步调用 host 官方接口（state.modelsDir 优先于环境变量），
+        // 否则冷启动后 host 仍按旧目录加载模型，界面看起来"没生效"。
+        if (keys.STRATA_MODELS_DIR) {
+          hostApi.attempted = true;
+          try {
+            const token = await hostToken();
+            if (!token) {
+              hostApi.error = 'host token 不可用（host 未启动？）';
+            } else {
+              const resp = await fetch(
+                `http://${TARGET_HOST}:${TARGET_PORT}/api/storage/models-directory`, {
+                  method: 'POST',
+                  headers: { ...hostHeaders(token), 'content-type': 'application/json' },
+                  body: JSON.stringify({ directory: keys.STRATA_MODELS_DIR, unload: true }),
+                  signal: AbortSignal.timeout(30_000),
+                });
+              hostApi.status = resp.status;
+              if (!resp.ok) hostApi.error = (await resp.text()).slice(0, 200);
+            }
+          } catch (e) { hostApi.error = String((e && e.message) || e); }
+        }
       }
       let restart = 'none';
       if (body.restart) {

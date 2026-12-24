@@ -24,10 +24,11 @@
 - **fnOS 生命周期**：安装 / 启动 / 停止 / 状态 / 升级 / 卸载（卸载时可选
   保留或删除模型数据）。
 - **应用内更新面板**：侧栏「更多」菜单 →「检查应用更新…」→ 检查本仓库 Release
-  的更新 feed（`fn-strata-update.json`），SHA-256 校验后下载新 fpk 并一键安装
-  （安装时已预配 appcenter-cli 免密 sudoers）；sudoers 不可用时给出手动安装指引。
-  更新源可改为镜像站链接（默认 github.com）。原应用的「设置 → 关于 → 更新」区块
-  与侧栏更新按钮已隐藏（官方更新检查由网关屏蔽）。
+  的更新 feed（`fn-strata-update.json`），SHA-256 校验后下载安装包（首次下载提示
+  选保存目录，之后沿用，可在「更多 → 存储位置…」里改），再在 fnOS 应用中心 →
+  手动安装里选择该文件。另有「前往 Releases」按钮；更新源可改为镜像站链接
+  （默认 github.com）。原应用的「设置 → 关于 → 更新」区块与侧栏更新按钮已隐藏
+  （官方更新检查由网关屏蔽）。
 - **存储根目录自选与数据迁移**：侧栏「更多」→「存储位置…」用 fnOS 目录选择器（随包官方
   SDK，不可用时退化为手工输入）选存储根 / 数据 / 工作区 / 模型目录，写入
   `strata.env` 重启生效；可一键把现有 `strata-data`/`workspace`/`models` 迁到
@@ -185,9 +186,11 @@ feed/签名/校验和/图标等 meta 按 Strata 版本分目录缓存，新版�
 - **「有可用更新」点了没反应 / 官方「检查更新」**：v3 已修复版本误判；v7 起
   「设置 → 关于 → 更新」整块与侧栏更新按钮在网关入口下已隐藏、`/api/updates/check`
   由网关屏蔽。**应用本体更新**：fnOS 应用中心，或侧栏「更多」→「检查应用更新…」——
-  读本仓库 Release feed，SHA-256 校验后下载新 fpk 并一键安装；更新源可改镜像站链接
-  （默认 github.com）。若「检查更新」报 feed HTTP 404：通常是该 Release 缺少
-  `fn-strata-update.json` 资产（v7 已重建 0.2.40-1 修复，且 workflow 缺 feed 会自愈）。
+  读本仓库 Release feed，SHA-256 校验后下载安装包（首次选保存目录，之后沿用，可在
+  「存储位置」里改，再到 fnOS 应用中心 → 手动安装里选它；「前往 Releases」按钮可
+  打开 release 页）；更新源可改镜像站链接（默认 github.com）。若「检查更新」报
+  feed HTTP 404：通常是该 Release 缺少 `fn-strata-update.json` 资产（v7 已重建
+  0.2.40-1 修复，且 workflow 缺 feed 会自愈）。
 - **首启「无法读取下载列表」/ 检查更新失败，报 `'0.2.35\r' is not a version number…`**：
   根因是 Windows 上写的 `PAYLOAD-VERSION` 带了 CRLF，`STRATA_APP_VERSION` 末尾混入 `\r`。
   v5（0.2.35-7）已修（LF 写入 + 解析时 strip），装新包即可。

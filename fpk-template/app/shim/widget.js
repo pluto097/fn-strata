@@ -2,9 +2,10 @@
  *
  * 由 gateway shim 注入官方 UI（gateway.mjs 的 ADAPTER/WIDGET_TAG），仅网关入口
  * （/app/fn-strata）可见；8791 端口入口没有。功能：
- *   - 应用更新：检查本仓库 GitHub Release feed → 下载 fpk（进度条）→ sha256 校验 →
- *     appcenter-cli 一键安装（sudoers 免密），否则给手动安装说明；可在面板里改
- *     「更新源」（镜像站，默认 github.com）。
+ *   - 应用更新：检查本仓库 GitHub Release feed → 下载安装包（进度条 + sha256 校验）；
+ *     不再应用内安装——下载完显示文件位置，去 fnOS 应用中心手动安装。首次下载
+ *     提示选保存目录（之后沿用，可在「存储位置」改）；另有「前往 Releases」按钮。
+ *     可在面板里改「更新源」（镜像站，默认 github.com）。
  *   - 存储位置：查看/修改存储根、数据、工作区、模型目录（fnOS SDK 目录选择器，
  *     不可用时退化为手工输入绝对路径）；换存储根后一键迁移旧数据并重启。
  *   - 原应用的「设置 → 关于 → 更新」区块与侧栏更新按钮被隐藏（应用更新只走这里）；
@@ -88,7 +89,7 @@
     'font:11px/1.5 ui-monospace,monospace;color:#c8ccd2;margin:6px 0}',
     '#fw-panel .fw-bar{height:6px;background:#1b1d21;border-radius:3px;overflow:hidden;margin:6px 0}',
     '#fw-panel .fw-fill{height:100%;background:#1a73e8;width:0%;transition:width .3s}',
-    '#fw-panel .fw-msg{margin:6px 0;color:#fdd663;word-break:break-all}',
+    '#fw-panel .fw-msg{margin:6px 0;color:#fdd663;word-break:break-all;white-space:pre-wrap}',
     '#fw-panel .fw-msg.ok{color:#81c995}',
     '#fw-panel .fw-msg.err{color:#f28b82}',
     '#fw-panel a{color:#8ab4f8}',
@@ -287,6 +288,13 @@
   upSec.appendChild(srcBox);
 
   var upPoll = null;
+  var updateSeq = 0; // 只认最后一次 loadUpdate 的响应（改更新源/重试时旧请求可能晚到）
+  var releasesUrl = 'https://github.com/pluto097/fn-strata/releases';
+  var updateDirEl = null;
+  function openReleases() {
+    try { window.open(releasesUrl, '_blank', 'noopener,noreferrer'); } catch (e) { /* ignore */ }
+  }
+  function releasesButton() { return btn('前往 Releases', '', openReleases); }
   function setMsg(node, text, cls) {
     node.textContent = text || '';
     node.className = 'fw-msg' + (cls ? ' ' + cls : '');
@@ -315,9 +323,11 @@
   }
 
   function loadUpdate(force) {
+    var seq = ++updateSeq;
     clear(upRows); clear(upActions);
     setMsg(upMsg, force ? '检查中…' : '');
     api('update' + (force ? '?force=1' : '')).then(function (d) {
+      if (seq !== updateSeq) return;
       clear(upRows);
       upRows.appendChild(row('当前版本', d.current || '未知'));
       if (d.latest) upRows.appendChild(row('最新版本', d.latest));
@@ -327,35 +337,69 @@
         srcInfo = d.source;
         srcValueEl.textContent = sourceLabel(d.source);
       }
+      if (d.releasesUrl) releasesUrl = d.releasesUrl;
+      var ddVal = el('b', { text: d.downloadDir || '未设置（首次下载时选择）' });
+      updateDirEl = ddVal;
+      upRows.appendChild(el('div', { class: 'fw-row' },
+        [el('span', { text: '下载目录' }), ddVal]));
       if (d.changelog) {
         upCl.textContent = '更新内容：\n' + d.changelog;
         upCl.style.display = '';
       } else upCl.style.display = 'none';
       clear(upActions);
+      function recheck() { loadUpdate(true); }
       if (d.feedError && !d.latest) {
         setMsg(upMsg, '检查更新失败：' + d.feedError + '（可重试，或在下方「更新源」填镜像站链接）', 'err');
-        upActions.appendChild(btn('重试', '', function () { loadUpdate(true); }));
+        upActions.appendChild(btn('检查更新', '', recheck));
+        upActions.appendChild(releasesButton());
         return;
       }
-      if (!d.latest) { setMsg(upMsg, 'feed 里没有版本信息', 'err'); return; }
+      if (!d.latest) {
+        setMsg(upMsg, 'feed 里没有版本信息', 'err');
+        upActions.appendChild(btn('检查更新', '', recheck));
+        upActions.appendChild(releasesButton());
+        return;
+      }
       if (d.hasUpdate) {
         setMsg(upMsg, '发现新版本 ' + d.latest + (d.current ? '（当前 ' + d.current + '）' : ''));
-        upActions.appendChild(btn('下载更新', 'primary', function () { startDownload(d); }));
-        upActions.appendChild(btn('强制刷新', '', function () { loadUpdate(true); }));
+        upActions.appendChild(btn('下载安装包', 'primary', function () { beginDownload(d); }));
+        upActions.appendChild(btn('检查更新', '', recheck));
+        upActions.appendChild(releasesButton());
       } else {
         setMsg(upMsg, d.current === d.latest ? '已是最新版本' : '当前版本不低于最新版', 'ok');
-        upActions.appendChild(btn('强制刷新', '', function () { loadUpdate(true); }));
+        upActions.appendChild(btn('检查更新', '', recheck));
+        upActions.appendChild(releasesButton());
       }
-      // 已有下载完成/进行中的包：直接给安装入口
+      // 已有下载完成/进行中的包
       var u = d.update || readUpdateStateCache();
-      if (u && u.status === 'done') offerInstall(u);
+      if (u && u.status === 'done') showDownloaded(u);
       else if (u && u.status === 'downloading') { upProg.style.display = ''; pollDownload(); }
     }).catch(function (e) {
+      if (seq !== updateSeq) return;
       setMsg(upMsg, '请求失败：' + e.message, 'err');
     });
   }
   var _lastUpdateState = null;
   function readUpdateStateCache() { return _lastUpdateState; }
+
+  // 下载安装包前必须有下载目录；没有就提示选（首次下载），选完保存并立刻下载。
+  function ensureDownloadDir(d, onDone) {
+    chooseDir('安装包保存目录', d.downloadDir || '', function (dir) {
+      post('update/download-dir', { dir: dir }).then(function (r) {
+        if (r.error) { setMsg(upMsg, '保存下载目录失败：' + r.error, 'err'); return; }
+        d.downloadDir = r.downloadDir || dir;
+        if (updateDirEl) updateDirEl.textContent = d.downloadDir;
+        setMsg(upMsg, '下载目录已保存：' + d.downloadDir, 'ok');
+        onDone();
+      }).catch(function (e) { setMsg(upMsg, '保存下载目录失败：' + e.message, 'err'); });
+    }, function () { setMsg(upMsg, '已取消选择下载目录', ''); });
+  }
+
+  function beginDownload(d) {
+    if (d.downloadDir) { startDownload(d); return; }
+    setMsg(upMsg, '首次下载，请选择安装包保存目录…');
+    ensureDownloadDir(d, function () { startDownload(d); });
+  }
 
   function startDownload(info) {
     clear(upActions);
@@ -364,7 +408,16 @@
     post('update/download', {
       url: info.url, sha256: info.sha256, filename: info.filename, version: info.latest,
     }).then(function (r) {
-      if (r.error) { setMsg(upMsg, '下载启动失败：' + r.error, 'err'); return; }
+      if (r.error) {
+        if (r.code === 'no_download_dir') {
+          setMsg(upMsg, '请选择安装包保存目录…');
+          info.downloadDir = '';
+          ensureDownloadDir(info, function () { startDownload(info); });
+          return;
+        }
+        setMsg(upMsg, '下载启动失败：' + r.error, 'err');
+        return;
+      }
       pollDownload();
     }).catch(function (e) { setMsg(upMsg, '下载启动失败：' + e.message, 'err'); });
   }
@@ -384,7 +437,7 @@
           clearInterval(upPoll); upPoll = null;
           upFill.style.width = '100%';
           upPct.textContent = s.sha256ok === false ? 'sha256 校验不通过！' : '下载完成，校验通过';
-          offerInstall(s);
+          showDownloaded(s);
         } else if (s.status === 'error') {
           clearInterval(upPoll); upPoll = null;
           setMsg(upMsg, '下载失败：' + (s.error || '未知错误'), 'err');
@@ -394,28 +447,24 @@
     }, 1200);
   }
 
-  function offerInstall(s) {
+  // 下载完成：不再有「安装更新」——显示文件位置 + 手动安装指引。
+  function showDownloaded(s) {
     clear(upActions);
-    upActions.appendChild(btn('安装更新', 'primary', function () {
-      if (!confirm('现在安装 ' + (s.filename || '新版本') + '？\n应用会短暂重启，下载的安装包不会被删除。')) return;
-      post('update/install', {}).then(function (r) {
-        if (r.error) { setMsg(upMsg, '安装失败：' + r.error, 'err'); return; }
-        if (r.status === 'installing') {
-          setMsg(upMsg, '安装中…应用会短暂重启，稍后刷新页面即可看到新版本。', 'ok');
-        } else {
-          setMsg(upMsg, '需要手动安装：', '');
-          var pre = el('pre', { class: 'fw-cl' });
-          pre.textContent = (r.instructions || []).join('\n') +
-            (r.url ? '\n\n下载地址：' + r.url : '');
-          upActions.appendChild(pre);
-        }
-      }).catch(function (e) { setMsg(upMsg, '安装请求失败：' + e.message, 'err'); });
-    }));
+    upProg.style.display = '';
+    upFill.style.width = '100%';
+    upPct.textContent = s.sha256ok === false ? 'sha256 校验不通过！' : '下载完成，校验通过';
+    setMsg(upMsg,
+      '已下载安装包：' + (s.filename || '') + '\n保存位置：' + (s.path || '') + '\n' +
+      '请在 fnOS 应用中心 → 手动安装 → 选择该文件。',
+      s.sha256ok === false ? 'err' : 'ok');
     upActions.appendChild(btn('重新下载', '', function () {
-      post('update/download', { url: s.url, sha256: s.sha256, filename: s.filename }).then(function () {
+      post('update/download', { url: s.url, sha256: s.sha256, filename: s.filename }).then(function (r) {
+        if (r.error) { setMsg(upMsg, '下载启动失败：' + r.error, 'err'); return; }
         pollDownload();
       });
     }));
+    upActions.appendChild(btn('检查更新', '', function () { loadUpdate(true); }));
+    upActions.appendChild(releasesButton());
   }
 
   // ================= 存储位置 =================
@@ -443,11 +492,13 @@
       if (d.hostModelsDir && d.hostModelsDir !== d.modelsDir) {
         stRows.appendChild(row('模型目录（host 生效）', d.hostModelsDir));
       }
+      stRows.appendChild(row('更新包下载目录', d.downloadDir || '未设置（首次下载时选择）'));
       clear(stGrid);
       stGrid.appendChild(btn('存储根…', '', function () { pickDir('storageDir', '存储根'); }));
       stGrid.appendChild(btn('数据目录…', '', function () { pickDir('dataDir', '数据目录'); }));
       stGrid.appendChild(btn('工作区…', '', function () { pickDir('workspaceDir', '工作区'); }));
       stGrid.appendChild(btn('模型目录…', '', function () { pickDir('modelsDir', '模型目录'); }));
+      stGrid.appendChild(btn('下载目录…', '', function () { pickDownloadDir(); }));
       var restartBtn = btn('保存并重启', '', function () {
         if (!confirm('保存当前设置并重启 Strata？')) return;
         post('storage', { restart: true }).then(function (r) {
@@ -522,40 +573,53 @@
     return sdkPromise;
   }
 
-  function pickDir(key, label) {
-    setMsg(stMsg, '打开目录选择器…');
+  // 通用目录选择：fnOS SDK（@trimjs/web-app）优先，失败退化为手工输入。
+  // 成功 → onDir(绝对路径)；取消 → onCancel()。
+  function chooseDir(label, current, onDir, onCancel) {
+    function manual() {
+      var v = prompt('输入' + label + '的绝对路径（NAS 本机路径，须存在且可被 Strata 写入）：', current || '');
+      if (!v || !v.trim()) { if (onCancel) onCancel(); return; }
+      onDir(v.trim());
+    }
     ensureSdk().then(function (TrimApp) {
-      if (!TrimApp) {
-        manualPick(key, label);
-        return;
-      }
+      if (!TrimApp) { manual(); return; }
       var sdk;
       try { sdk = new TrimApp({ appName: 'fn-strata' }); }
-      catch (e) { manualPick(key, label); return; }
+      catch (e) { manual(); return; }
       var p;
       try {
         p = sdk.pickUserFile({ directory: true, sidebarGroup: ['myFiles', 'storage', 'external'] });
-      } catch (e) { manualPick(key, label); return; }
-      if (!p || typeof p.then !== 'function') { manualPick(key, label); return; }
+      } catch (e) { manual(); return; }
+      if (!p || typeof p.then !== 'function') { manual(); return; }
       p.then(function (resp) {
         var dir = resp && resp.data && resp.data[0];
-        if (!dir) { setMsg(stMsg, '未选择目录'); return; }
-        saveDir(key, dir, label);
-      }).catch(function (e) {
-        setMsg(stMsg, '选择器失败（' + (e && e.message ? e.message : e) + '），改为手工输入：', '');
-        manualPick(key, label);
-      });
+        if (!dir) { if (onCancel) onCancel(); return; }
+        onDir(dir);
+      }).catch(function () { manual(); });
     });
   }
 
-  function manualPick(key, label) {
+  function pickDir(key, label) {
+    setMsg(stMsg, '打开目录选择器…');
     var cur = storageData && ({
       storageDir: storageData.storageRoot, dataDir: storageData.dataDir,
       workspaceDir: storageData.workspace, modelsDir: storageData.modelsDir,
     })[key];
-    var v = prompt('输入' + label + '的绝对路径（NAS 本机路径，须存在且可被 Strata 写入）：', cur || '');
-    if (!v || !v.trim()) { setMsg(stMsg, '已取消'); return; }
-    saveDir(key, v.trim(), label);
+    chooseDir(label, cur || '', function (dir) { saveDir(key, dir, label); },
+      function () { setMsg(stMsg, '已取消'); });
+  }
+
+  // 「存储位置」里改更新安装包的下载目录（与首次下载时选的是同一设置）。
+  function pickDownloadDir() {
+    setMsg(stMsg, '打开目录选择器…');
+    chooseDir('更新包下载目录', (storageData && storageData.downloadDir) || '', function (dir) {
+      post('update/download-dir', { dir: dir }).then(function (r) {
+        if (r.error) { setMsg(stMsg, '保存下载目录失败：' + r.error, 'err'); return; }
+        if (storageData) storageData.downloadDir = r.downloadDir;
+        setMsg(stMsg, '更新包下载目录已保存：' + r.downloadDir, 'ok');
+        loadStorage();
+      }).catch(function (e) { setMsg(stMsg, '保存下载目录失败：' + e.message, 'err'); });
+    }, function () { setMsg(stMsg, '已取消'); });
   }
 
   function saveDir(key, dir, label) {
