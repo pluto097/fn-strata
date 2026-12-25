@@ -205,5 +205,3 @@ feed/签名/校验和/图标等 meta 按 Strata 版本分目录缓存，新版�
 - 本仓库代码：[MIT](LICENSE)。
 - Strata 及构建时获取的官方构件/源码：上游 MIT，版权归上游所有，本仓库不分发；
   详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-- 推送到你的 GitHub：仓库已关联 remote 时直接 `git push -u origin main`；
-  未关联时 `git remote add origin <你的仓库地址>`。
