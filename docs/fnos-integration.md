@@ -426,47 +426,52 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 | `GET /__fnos/ls?dir=` | 目录列表：`opendir` + `lstat`（不追符号链接），相对路径 400，不存在/非目录 404，上限 1000 条 + `truncated`；返回 `{dir, parent, entries:[{name, path, isDir, bytes}], truncated}` |
 | `GET /__fnos/read?file=` | 单文件原始字节（octet-stream，no-store），>8MB 413，相对路径 400，不存在/非普通文件 404 |
 
-### 16.3 构建期 UI 补丁（`build.py::_patch_ui_for_fnos`，0.2.41-2 起 27 处，幂等）
+### 16.3 构建期 UI 补丁（0.2.45 起 18 处，挂在共享入口上）
 
-官方 git 源码不动；补丁在 `vite build` 前施加到克隆树（锚点缺失即构建失败，
-防上游漂移静默失效）：
+官方 git 源码不动；`tools/fpk-build/ui_patches.py` 在 `vite build` 前把补丁施加到
+克隆树。0.2.45 重构了官方目录流程，旧版逐按钮大段替换已不可靠；现在统一挂在
+选择目录的共享函数上，模型导入的两个页面也由同一个 hook 覆盖：
 
-1. **`lib/folder-pick.ts`**（0.2.41-1 为 2 处，0.2.41-2 起 4 处）：
-   `postWithFolderFallback(url, title?)` 开头先试 `hasFnosPicker()` → SDK 选目录 →
-   `api.post(url, { path })`；host 400 直接抛出（调用方显示原因）；SDK 失败落回
-   官方流程。文件尾部新增 `__FNOS_PICK_DIR__` 全局声明、`hasFnosPicker`、
-   `fnosPick`、`fnosChooseFolder`（`null`=取消，`undefined`=无桥/失败）。
-2. **`screens/Skills.tsx`**（3 处）：「仅限 Strata 本机」的 hostname 门槛改为
-   `!hasFnosPicker() && !pageIsOnThisComputer(...)` —— 有桥时任何电脑都能选 NAS 目录；
-   `postWithFolderFallback` 传可读标题 `tr('Add skill')`。
-3. **`components/SettingsStorage.tsx`**（2 处）：旧版模型目录表单旁加「浏览 NAS 文件夹」
-   按钮（`fnosPick` → `setDirectory`）。
-4. **`components/LocalModelImport.tsx`**（2 处）：模型路径表单加「浏览 NAS」按钮
-   （选中即 `setPath` + 立即 `browse(dir)` 预览）。
-5. **`components/GuidedSetup.tsx`**（2 处）：引导设置「已有模型文件夹」加同款按钮。
-6. **`components/ComposerControls.tsx`**（3 处）：聊天「添加文件夹」→ SDK 选目录 →
-   `GET /__fnos/ls` 列目录 → 文本类（`textTypes` 扩展名）且 ≤256KB 的文件逐个
-   `GET /__fnos/read` 读成 `File`（上限 64 个，累计 ≤256KB）→ `addFilesLatest.current(files)`
-   进 composer；空文件夹提示、SDK 失效回退原生 `webkitdirectory`。
-7. **i18n**：`ui-en/ui-zh.json` 按内容幂等追加 4 条（Browse NAS folders /
-   Browse NAS / Choose a folder on the NAS / No text files found in that folder.），
-   下一个空闲 `uiNN` 序号，中英同 id。
-8. **0.2.41-2 新增的官方选夹按钮**：
-   - `components/ModelsFolderDialog.tsx`（2 处）：`pick('')` 先 `fnosChooseFolder(tr('Change folder'))`
-     → `path` 回家；取消静默、SDK 失败走原 host chooser（「更改文件夹」「Choose another folder」「重选」全走此函数）。
-   - `components/UseModelFiles.tsx`（3 处）：新增 `chooseFolder()`；「选择文件夹」不再 `check('')`。
-   - `components/NativeLocalModel.tsx`（3 处）：`CustomLocalModel` 同步处理。
-   - `lib/chat-folder.ts`（2 处）+ `lib/store.ts`（2 处）：`workspaces/pick` 传可读标题
-     （`Choose the folder this chat works in` / `Add a workspace folder`）；`pickWorkspace` 失败 toast。
+1. **`lib/folder-pick.ts`**（3 处）：补上 `tr` import；把
+   `postWithFolderFallback(url, signal?, title?)` 开头改为有桥先试 SDK 选目录，
+   选中后用同一个 `signal` `api.post(url, { path })`，取消直接返回取消；无桥或
+   SDK reject 才落回官方宿主选择器/路径输入流程。文件尾部新增
+   `__FNOS_PICK_DIR__` 声明、`hasFnosPicker`、`fnosPick`、`fnosChooseFolder`
+   （`null`=取消，`undefined`=无桥/失败）。聊天文件夹、工作区、技能预览因此自动接入，
+   不再单独补丁 `chat-folder.ts`、`store.ts`、`ChatDownloadReview.tsx`。
+2. **`screens/Skills.tsx`**（2 处）：本机门槛改为
+   `hasFnosPicker() || pageIsOnThisComputer(...)`，NAS 网关页面可显示导入按钮；
+   `previewFolder` 仍由统一目录桥选择。
+3. **`components/ModelImportCheck.tsx`**（4 处）：共享 `useModelImport` 新增
+   `choose()`：选中才 `check(path)`，取消不扫描；SDK 失败或无桥调用原 `check('')`。
+   返回并绑定共享选择器按钮，覆盖 `UseModelFiles` 与 `CustomLocalModel`，不再分别改这两个组件。
+4. **`components/ModelsFolderDialog.tsx`**（2 处）：`pick('')` 先调用
+   `fnosChooseFolder`；取消结束，选中路径直接进入官方目录规划，失败回落原流程。
+5. **`components/SettingsStorage.tsx`**（2 处）：保留的目录编辑表单旁增加仅桥可用时
+   显示的「浏览 NAS」按钮，只填路径，保存仍走原逻辑。
+6. **`components/LocalModelImport.tsx`**（2 处）：本机文件浏览旁增加同款按钮，
+   选中后填路径并打开该目录；手工路径和文件浏览保留。新版已无 `GuidedSetup`，不再打该补丁。
+7. **`components/ComposerControls.tsx`**（3 处）：聊天「添加文件夹」→ SDK 选目录 →
+   `GET /__fnos/ls` 列目录 → 文本扩展名且单文件/累计 ≤256KB 的文件逐个
+   `GET /__fnos/read` 读成 `File`（上限 64 个）→ `addFilesLatest.current(files)`；
+   空目录提示、SDK 失败回退原生 `webkitdirectory`。扩展名表放在注入函数内，因为新版
+   官方 `textTypes` 不再由该组件定义。
+8. **i18n**：`ui-en/ui-zh.json` 按内容追加 3 条（Browse NAS / Choose a folder on
+   the NAS / No text files found in that folder.），使用下一个空闲 `uiNN`，中英同 id。
+
+**避免半补丁和坏包**：每次 `build-ui` 先将缓存源码 `git reset --hard` 到钉定
+tag，再一次性检查全部目标文件与唯一锚点；有任何漂移就列出全部问题并且一个文件也
+不写。补丁后先运行官方 `npm run typecheck`，再 Vite 构建。补丁不再用“替换文本已存在”
+判断幂等，因为上游可能自己写出了相同代码。
 
 ### 16.4 回退语义
 
 | 场景 | 行为 |
 | --- | --- |
-| fnOS 网关页面 + SDK 可用 | 全部入口走飞牛目录选择器 |
-| 直连 `:8791` / 局域网 / vendor 缺失 | `__FNOS_PICK_DIR__` 不存在或 reject → 官方输入路径对话框（模型目录/技能/引导/本地导入）或原生 `webkitdirectory`（聊天） |
+| fnOS 网关页面 + SDK 可用 | 上述入口走飞牛目录选择器；选中路径作为 `{ path }` 交给现有接口 |
+| 直连 `:8791` / 局域网 / vendor 缺失 | `__FNOS_PICK_DIR__` 不存在或 reject → 官方宿主选择器及其路径输入回退；聊天回退原生 `webkitdirectory` |
 | 用户取消选择器 | `null` → 表单保持原值，不提交 |
-| host 拒绝路径（400） | 调用方显示 host 的 400 原因，可再点按钮重选（0.2.41-1 曾静默重开选择器） |
+| host 拒绝选中的路径 | 与官方输入路径的拒绝一致：调用方显示原因，不静默重开第二个选择器 |
 
 ### 16.5 smoke 新增断言
 

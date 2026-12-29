@@ -16,7 +16,7 @@ Stages (default: fetch, verify, build-ui, assemble, pack):
   build-ui  npm ci + fnOS source patches + `vite build --base=./` in app/host
             (official source; the fnOS picker patches are applied at build time)
   assemble  merge fpk-template + payload into build/fpk-root/
-  pack      run ``fnpack build --nosign`` and collect the .fpk
+  pack      run ``fnpack build --nosign`` (or sign with --sign/--cert/--key on Linux)
   smoke     (optional) boot the host + gateway shim locally and probe them
 
 Examples::
@@ -24,6 +24,8 @@ Examples::
   python tools/fpk-build/build.py                    # latest Strata release
   python tools/fpk-build/build.py --version 0.2.35  # pinned version
   python tools/fpk-build/build.py --smoke           # + local smoke test
+  python tools/fpk-build/build.py --sign            # Linux: use imported fnpack certificate
+  python tools/fpk-build/build.py --cert developer.crt --key developer.key  # Linux signed
   python tools/fpk-build/build.py --stub-payload    # template smoke (no UI build)
 """
 from __future__ import annotations
@@ -49,6 +51,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as vr  # noqa: E402
+from ui_patches import UIPatchError, apply_fnos_ui_patches  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "fpk-template"
@@ -86,6 +89,30 @@ def _write_lf(path: Path, text: str) -> None:
     the update check failed. Write these files byte-for-byte as LF.
     """
     path.write_bytes(text.encode("utf-8"))
+
+
+def prepare_signing(cert: str | None = None, key: str | None = None,
+                    *, imported: bool = False) -> dict:
+    """Validate the selected local signing source without reading private keys."""
+    if os.name == "nt":
+        raise BuildError(
+            "signed builds are not supported by the Windows fnpack: it drops "
+            "POSIX executable bits, and repairing the package after signing would "
+            "invalidate the signature; build the signed .fpk on Linux with --sign "
+            "(after fnpack cert import) or explicit --cert/--key files")
+    if imported:
+        return {"mode": "imported"}
+    if not cert or not key:
+        raise BuildError("explicit signing needs both --cert and --key")
+    cert_path, key_path = Path(cert).expanduser().resolve(), Path(key).expanduser().resolve()
+    for flag, path in (("--cert", cert_path), ("--key", key_path)):
+        if not path.is_file():
+            raise BuildError(f"{flag} file does not exist or is not a regular file")
+    staged = FPK_ROOT.resolve()
+    for flag, path in (("--cert", cert_path), ("--key", key_path)):
+        if path == staged or staged in path.parents:
+            raise BuildError(f"{flag} must be kept outside the fpk staging directory")
+    return {"mode": "files", "cert": str(cert_path), "key": str(key_path)}
 
 
 # --------------------------------------------------------------------------
@@ -466,304 +493,21 @@ def _install_official_icons(meta: Path) -> None:
 # --------------------------------------------------------------------------
 
 def _patch_ui_for_fnos(work: Path) -> None:
-    """Apply the fnOS integration patches to the freshly cloned official UI source.
-
-     Idempotent: an anchor already followed by the patched text is skipped; a
-     missing anchor (upstream drift) fails the build loudly. The patch sites:
-     the folder-pick bridge, the Skills gate, the three typed-path forms
-     (model directory / onboarding / local import), the host-chooser buttons
-     (models folder card, "use model files I have", local model files), the
-     composer's folder attach, and the i18n strings for the new Browse buttons.
-    """
-    src = work / "src"
-    if not (src / "lib" / "folder-pick.ts").exists():
-        raise BuildError("UI source layout changed: src/lib/folder-pick.ts missing")
-
-    # --- i18n: reserve the next sequential uiNN ids for the fnOS picker strings ---
-    loc = src / "locales"
-    en_path, zh_path = loc / "ui-en.json", loc / "ui-zh.json"
-    if not (en_path.exists() and zh_path.exists()):
-        raise BuildError("locale files ui-en.json/ui-zh.json missing")
-    en = json.loads(en_path.read_text(encoding="utf-8"))
-    zh = json.loads(zh_path.read_text(encoding="utf-8"))
-    want = [
-        ("Browse NAS folders", "浏览 NAS 文件夹"),
-        ("Browse NAS", "浏览 NAS"),
-        ("Choose a folder on the NAS", "选择 NAS 上的文件夹"),
-        ("No text files found in that folder.", "该文件夹里没有找到文本文件。"),
-    ]
-    # 按内容查 id（幂等）：已有该译文就复用它的 id，没有才分配下一个序号。
-    en_by_val = {v: k for k, v in en.items()}
-    zh_by_val = {v: k for k, v in zh.items()}
-    mx = max((int(k[2:]) for k in en if re.fullmatch(r"ui\d+", k)), default=0)
-    changed = False
-    for v_en, v_zh in want:
-        kid = en_by_val.get(v_en)
-        if kid is None:
-            mx += 1
-            kid = f"ui{mx}"
-            en_by_val[v_en] = kid
-            changed = True
-        en[kid] = v_en
-        zkid = zh_by_val.get(v_zh, kid)
-        if zkid not in zh:
-            zh[zkid] = v_zh
-            changed = True
-    if changed:
-        for p, obj in ((en_path, en), (zh_path, zh)):
-            p.write_text(json.dumps(obj, indent=1, ensure_ascii=False) + "\n",
-                         encoding="utf-8")
-        log("i18n: fnOS picker strings ensured in ui-en/ui-zh")
-
-    # --- text patches: (relative path under src/, anchor, replacement) ---
-    patches: list[tuple[str, str, str]] = [
-        # P1c folder-pick.ts: tr() for the picker titles.
-        ("lib/folder-pick.ts",
-         "import { ApiError, api } from './client';\n",
-         "import { ApiError, api } from './client';\nimport { tr } from './i18n';\n"),
-        # P1a folder-pick.ts: try the fnOS SDK picker before the official flow.
-        ("lib/folder-pick.ts",
-         "export async function postWithFolderFallback<T>(url: string): Promise<T | { cancelled: true }> {\n"
-         "  try { return await api.post<T>(url, {}); }\n",
-         "export async function postWithFolderFallback<T>(url: string, title?: string): Promise<T | { cancelled: true }> {\n"
-         "  // fnOS gateway: the SDK picker runs in the user's browser and answers with an absolute NAS\n"
-         "  // path (/vol1/...); the host accepts it as { path } exactly like a picked folder. SDK\n"
-         "  // unavailable (direct :8791, LAN page, bridge failure) → fall through to the official\n"
-         "  // typed-path dialog below.\n"
-         "  if (hasFnosPicker()) {\n"
-         "    let picked: string | null | undefined;\n"
-         "    try { picked = (await fnosPick({ title: title ?? tr('Choose folder') })) ?? null; }\n"
-         "    catch { picked = undefined; }\n"
-         "    if (picked) return await api.post<T>(url, { path: picked });\n"
-         "    if (picked === null) return { cancelled: true };\n"
-         "    // SDK failed: fall through to the host chooser (then the typed-path dialog).\n"
-         "  }\n"
-         "  try { return await api.post<T>(url, {}); }\n"),
-        # P1b folder-pick.ts: the bridge helpers (global declaration + accessors).
-        ("lib/folder-pick.ts",
-         "export function pageIsOnThisComputer(hostname: string): boolean {\n"
-         "  return /^(localhost|127(\\.\\d{1,3}){3}|\\[?::1\\]?)$/i.test(hostname);\n"
-         "}\n",
-         "export function pageIsOnThisComputer(hostname: string): boolean {\n"
-         "  return /^(localhost|127(\\.\\d{1,3}){3}|\\[?::1\\]?)$/i.test(hostname);\n"
-         "}\n"
-         "\n"
-         "/** fnOS gateway bridge (shim-injected pick.js): only present under the fnOS app gateway. */\n"
-         "declare global {\n"
-         "  interface Window {\n"
-         "    __FNOS_PICK_DIR__?: (opts?: { title?: string; directory?: boolean; accept?: string[] }) => Promise<string | null>;\n"
-         "  }\n"
-         "}\n"
-         "export const hasFnosPicker = (): boolean =>\n"
-         "  typeof window !== 'undefined' && typeof window.__FNOS_PICK_DIR__ === 'function';\n"
-         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
-         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n"),
-        # P7 folder-pick.ts: one-call fnOS folder helper for the host-chooser buttons.
-        ("lib/folder-pick.ts",
-         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
-         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n",
-         "export const fnosPick = (opts: { title?: string; directory?: boolean; accept?: string[] } = {}): Promise<string | null> | undefined =>\n"
-         "  hasFnosPicker() ? window.__FNOS_PICK_DIR__!(opts) : undefined;\n"
-         "\n"
-         "/** fnOS gateway: pick a NAS folder. null = cancelled; undefined = no bridge or SDK failure (caller falls back). */\n"
-         "export async function fnosChooseFolder(title?: string): Promise<string | null | undefined> {\n"
-         "  if (!hasFnosPicker()) return undefined;\n"
-         "  try { return (await fnosPick({ title })) ?? null; }\n"
-         "  catch { return undefined; }\n"
-         "}\n"),
-        # P2 Skills.tsx: the SDK picker works from any computer, so the
-        # "Strata's own computer" guard only applies without the bridge.
-        ("screens/Skills.tsx",
-         "import { pageIsOnThisComputer, postWithFolderFallback } from '../lib/folder-pick';",
-         "import { hasFnosPicker, pageIsOnThisComputer, postWithFolderFallback } from '../lib/folder-pick';"),
-        ("screens/Skills.tsx",
-         "        if (!pageIsOnThisComputer(window.location.hostname))",
-         "        if (!hasFnosPicker() && !pageIsOnThisComputer(window.location.hostname))"),
-        # P2c Skills.tsx: a readable picker title instead of the API path.
-        ("screens/Skills.tsx",
-         "}>('/api/skills/add') as {",
-         "}>('/api/skills/add', tr('Add skill')) as {"),
-        # P3 SettingsStorage.tsx: Browse button next to the typed model-directory form.
-        ("components/SettingsStorage.tsx",
-         "import { tr } from '../lib/i18n';",
-         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
-        ("components/SettingsStorage.tsx",
-         "<div className=\"row\"><Btn variant=\"primary\" type=\"submit\" disabled={directoryPending || directoryBlocked || !directory.trim()}>",
-         "<div className=\"row\">{hasFnosPicker() ? <Btn type=\"button\" disabled={directoryPending || directoryBlocked} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Model directory') }); if (dir) setDirectory(dir); } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS folders')}</Btn> : null}<Btn variant=\"primary\" type=\"submit\" disabled={directoryPending || directoryBlocked || !directory.trim()}>"),
-        # P4 LocalModelImport.tsx: Browse button next to the typed model path form.
-        ("components/LocalModelImport.tsx",
-         "import { tr } from '../lib/i18n';",
-         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
-        ("components/LocalModelImport.tsx",
-         "onChange={e => setPath(e.target.value)}/><Btn type=\"submit\" disabled={pending || !path.trim()}>{tr(\"Go\")}</Btn></form>",
-         "onChange={e => setPath(e.target.value)}/>{hasFnosPicker() ? <Btn type=\"button\" disabled={pending} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Model file or folder path') }); if (dir) { setPath(dir); void browse(dir); } } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS')}</Btn> : null}<Btn type=\"submit\" disabled={pending || !path.trim()}>{tr(\"Go\")}</Btn></form>"),
-        # P5 GuidedSetup.tsx: Browse button in the onboarding "existing folder" form.
-        ("components/GuidedSetup.tsx",
-         "import { tr } from '../lib/i18n';",
-         "import { tr } from '../lib/i18n';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
-        ("components/GuidedSetup.tsx",
-         "spellCheck={false}/><Btn type=\"submit\" size=\"sm\" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form>",
-         "spellCheck={false}/>{hasFnosPicker() ? <Btn type=\"button\" size=\"sm\" disabled={pending} onClick={() => { void (async () => { try { const dir = await fnosPick({ title: tr('Existing model folder') }); if (dir) { setPath(dir); void browse(dir); } } catch { /* SDK unavailable: keep the typed form */ } })(); }}>{tr('Browse NAS')}</Btn> : null}<Btn type=\"submit\" size=\"sm\" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form>"),
-        # P6 ComposerControls.tsx: 「添加文件夹」→ SDK picker → gateway ls/read →
-        # text attachments; native webkitdirectory stays the fallback.
-        ("components/ComposerControls.tsx",
-         "import { busyDropKind } from '../lib/busy-drop';",
-         "import { busyDropKind } from '../lib/busy-drop';\nimport { fnosPick, hasFnosPicker } from '../lib/folder-pick';"),
-        ("components/ComposerControls.tsx",
-         "addFilesLatest.current = files => addFiles(files);",
-         "addFilesLatest.current = files => addFiles(files);\n"
-         "    // fnOS: 「添加文件夹」→ SDK 目录选择器 → 网关列目录/读文件 → 文本附件进 composer。\n"
-         "    // 桥不可用（直连 8791/LAN）→ 回退原生 webkitdirectory 文件夹选择。\n"
-         "    async function fnosAttachFolder() {\n"
-         "      const P = (window as unknown as { __FNOS_PREFIX__?: string }).__FNOS_PREFIX__ || '';\n"
-         "      let dir: string | null;\n"
-         "      try { dir = (await fnosPick({ title: tr('Choose a folder on the NAS') })) ?? null; }\n"
-         "      catch { folder.current?.click(); return; }\n"
-         "      if (!dir) return;\n"
-         "      try {\n"
-         "        const resp = await fetch(`${P}/__fnos/ls?dir=${encodeURIComponent(dir)}`);\n"
-         "        if (!resp.ok) throw new Error((await resp.json().catch(() => ({})) as { error?: string }).error || `HTTP ${resp.status}`);\n"
-         "        const data = await resp.json() as { entries: { name: string; path: string; isDir: boolean; bytes: number }[] };\n"
-         "        const picked: File[] = [];\n"
-         "        let total = 0;\n"
-         "        for (const ent of data.entries) {\n"
-         "          if (picked.length >= 64) break;\n"
-         "          if (ent.isDir || !textTypes.test(ent.name) || ent.bytes > 256 * 1024 || total + ent.bytes > 256 * 1024) continue;\n"
-         "          const fr = await fetch(`${P}/__fnos/read?file=${encodeURIComponent(ent.path)}`);\n"
-         "          if (!fr.ok) continue;\n"
-         "          const buf = await fr.arrayBuffer();\n"
-         "          if (total + buf.byteLength > 256 * 1024) continue;\n"
-         "          total += buf.byteLength;\n"
-         "          picked.push(new File([buf], ent.name, { type: 'text/plain' }));\n"
-         "        }\n"
-         "        if (!picked.length) { onError(tr('No text files found in that folder.')); return; }\n"
-         "        await addFilesLatest.current(picked);\n"
-         "      } catch (e) {\n"
-         "        onError(e instanceof Error ? e.message : String(e));\n"
-         "      }\n"
-         "    }"),
-        ("components/ComposerControls.tsx",
-         "onClick={() => { setMenu(false); folder.current?.click(); }}",
-         "onClick={() => { setMenu(false); if (hasFnosPicker()) void fnosAttachFolder(); else folder.current?.click(); }}"),
-        # P8 ModelsFolderDialog.tsx: Settings > Storage > Models folder "Change folder"
-        # (the native ModelsFolderCard; the legacy SettingsStorage form is P3).
-        ("components/ModelsFolderDialog.tsx",
-         "import { tr, localeTag } from '../lib/i18n';",
-         "import { tr, localeTag } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
-        ("components/ModelsFolderDialog.tsx",
-         "    async function pick(path = '') {\n"
-         "        setPending(true);\n"
-         "        setError(null);\n"
-         "        setNotice('');\n"
-         "        try {\n"
-         "            const result = await api.post<{ cancelled?: boolean; plan?: Plan }>('/api/native/models-folder/plan', { path });",
-         "    async function pick(path = '') {\n"
-         "        // fnOS gateway: no typed path → the SDK folder picker first (cancel does nothing;\n"
-         "        // no bridge or SDK failure falls through to the official host chooser → typed path).\n"
-         "        if (!path) {\n"
-         "            setPending(true);\n"
-         "            const picked = await fnosChooseFolder(tr('Change folder'));\n"
-         "            setPending(false);\n"
-         "            if (picked === null) return;\n"
-         "            if (picked) path = picked;\n"
-         "        }\n"
-         "        setPending(true);\n"
-         "        setError(null);\n"
-         "        setNotice('');\n"
-         "        try {\n"
-         "            const result = await api.post<{ cancelled?: boolean; plan?: Plan }>('/api/native/models-folder/plan', { path });"),
-        # P9 UseModelFiles.tsx: "Use model files I have" → "Choose folder".
-        ("components/UseModelFiles.tsx",
-         "import { tr } from '../lib/i18n';",
-         "import { tr } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
-        ("components/UseModelFiles.tsx",
-         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
-         "        finally { setPending(false); }\n"
-         "    }\n"
-         "    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);",
-         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
-         "        finally { setPending(false); }\n"
-         "    }\n"
-         "    /* fnOS gateway: Choose folder opens the SDK picker; no bridge or SDK failure → official host chooser. */\n"
-         "    async function chooseFolder() {\n"
-         "        setPending(true);\n"
-         "        const picked = await fnosChooseFolder(tr('Folder or file'));\n"
-         "        setPending(false);\n"
-         "        if (picked === null) return;\n"
-         "        await check(picked ?? '');\n"
-         "    }\n"
-         "    useEffect(() => { if (initialPath) void check(initialPath); return () => { if (timer.current) clearTimeout(timer.current); }; }, []);"),
-        ("components/UseModelFiles.tsx",
-         "<Btn icon=\"folder\" disabled={busy} onClick={() => void check('')}>{tr(\"Choose folder\")}</Btn>",
-         "<Btn icon=\"folder\" disabled={busy} onClick={() => void chooseFolder()}>{tr(\"Choose folder\")}</Btn>"),
-        # P10 NativeLocalModel.tsx (CustomLocalModel): "Use local model files" → "Choose folder".
-        ("components/NativeLocalModel.tsx",
-         "import { tr } from '../lib/i18n';",
-         "import { tr } from '../lib/i18n';\nimport { fnosChooseFolder } from '../lib/folder-pick';"),
-        ("components/NativeLocalModel.tsx",
-         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
-         "        finally { setPending(false); }\n"
-         "    }\n"
-         "    /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */\n"
-         "    useEffect(() => { const path = initialPath || parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);",
-         "        catch (e) { setError(e instanceof Error ? e.message : String(e)); }\n"
-         "        finally { setPending(false); }\n"
-         "    }\n"
-         "    /* fnOS gateway: Choose folder opens the SDK picker; no bridge or SDK failure → official host chooser. */\n"
-         "    async function chooseFolder() {\n"
-         "        setPending(true);\n"
-         "        const picked = await fnosChooseFolder(tr('Choose folder'));\n"
-         "        setPending(false);\n"
-         "        if (picked === null) return;\n"
-         "        await check(picked ?? '');\n"
-         "    }\n"
-         "    /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */\n"
-         "    useEffect(() => { const path = initialPath || parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);"),
-        ("components/NativeLocalModel.tsx",
-         "<Btn icon=\"folder\" disabled={pending || !!active} onClick={() => void check('')}>{tr(\"Choose folder\")}</Btn>",
-         "<Btn icon=\"folder\" disabled={pending || !!active} onClick={() => void chooseFolder()}>{tr(\"Choose folder\")}</Btn>"),
-        # P11 postWithFolderFallback callers: readable picker titles / visible errors.
-        ("lib/chat-folder.ts",
-         "import { postWithFolderFallback } from './folder-pick';",
-         "import { tr } from './i18n';\nimport { postWithFolderFallback } from './folder-pick';"),
-        ("lib/chat-folder.ts",
-         "postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };",
-         "postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick', tr('Choose the folder this chat works in')) as { path?: string };"),
-        ("lib/store.ts",
-         "/** Opens the system folder chooser. Returns null when it is dismissed. */\n"
-         "export async function pickWorkspace(): Promise<string | null> {\n"
-         "  const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };\n"
-         "  return res.path ?? null;\n"
-         "}\n",
-         "/** Opens the system folder chooser. Returns null when it is dismissed. */\n"
-         "export async function pickWorkspace(): Promise<string | null> {\n"
-         "  try {\n"
-         "    const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick', tr('Add a workspace folder')) as { path?: string };\n"
-         "    return res.path ?? null;\n"
-         "  } catch (err) {\n"
-         "    pushToast('error', \"Couldn't add that folder\", err instanceof Error ? err.message : String(err));\n"
-         "    return null;\n"
-         "  }\n"
-         "}\n"),
-    ]
-
-    marker = src / ".fnos-ui-patch"
-    applied = 0
-    for rel, old, new in patches:
-        p = src / rel
-        if not p.exists():
-            raise BuildError(f"fnOS UI patch target missing: src/{rel}")
-        text = p.read_text(encoding="utf-8")
-        if new in text:
-            continue
-        if old not in text:
-            raise BuildError(f"fnOS UI patch anchor missing in src/{rel} (upstream drift?)")
-        if text.count(old) != 1:
-            raise BuildError(f"fnOS UI patch anchor not unique in src/{rel}")
-        p.write_text(text.replace(old, new), encoding="utf-8")
-        applied += 1
-    marker.write_text(f"{len(patches)} patches, {applied} applied this run\n", encoding="utf-8")
-    log(f"fnOS UI patches: {applied}/{len(patches)} applied to app/host/src")
+    """Apply the fnOS UI bridge to a pristine checkout of the pinned source."""
+    root = work.parents[1]
+    if not (root / ".git").exists():
+        raise BuildError("fnOS UI patches require the pinned Strata git checkout")
+    # Earlier builds patch this checkout in place. Restore it first so a failed
+    # run cannot leave an old half-patch behind and be mistaken for success.
+    _git(["reset", "--hard", "--quiet", "HEAD"], cwd=root)
+    marker = work / "src" / ".fnos-ui-patch"
+    marker.unlink(missing_ok=True)
+    try:
+        applied = apply_fnos_ui_patches(work)
+    except UIPatchError as exc:
+        raise BuildError(str(exc)) from exc
+    _write_lf(marker, f"{applied} patches applied this run\n")
+    log(f"fnOS UI patches: {applied} applied to app/host/src")
 
 
 def stage_build_ui(ctx: dict) -> None:
@@ -802,6 +546,13 @@ def stage_build_ui(ctx: dict) -> None:
         marker.write_text(lock_sha, encoding="utf-8")
 
     _patch_ui_for_fnos(work)
+    log("typechecking fnOS-patched UI (tsc --noEmit)")
+    proc = subprocess.run([npm, "run", "typecheck"], cwd=work,
+                          capture_output=True, text=True, errors="replace",
+                          env=env)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout[-4000:] + proc.stderr[-4000:])
+        raise BuildError("UI typecheck failed after fnOS patches (see output above)")
     log("vite build --base=./ (official source + build-time fnOS patches)")
     proc = subprocess.run([npm, "run", "build", "--", "--base=./"], cwd=work,
                           capture_output=True, text=True, errors="replace",
@@ -1118,6 +869,29 @@ def _control_source_modes(tar_path: Path | None) -> dict[str, int]:
     return modes
 
 
+def _prepare_signed_staged_modes(control_src: Path | None) -> None:
+    """Give fnpack correct POSIX modes so the signed archive never needs repair."""
+    if os.name == "nt":
+        raise BuildError("signed staging requires a POSIX filesystem")
+    if control_src is None:
+        raise BuildError("signed build needs the official Control archive to preserve executable modes")
+    ctrl_modes = _control_source_modes(control_src)
+    control_prefix = f"app/{APPNAME}/control/"
+    for dirpath, _dirnames, filenames in os.walk(FPK_ROOT):
+        os.chmod(dirpath, 0o755)
+        for name in filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(FPK_ROOT).as_posix()
+            mode = 0o644
+            if rel.startswith(("cmd/", "wizard/")) or rel == f"app/{APPNAME}/node/node":
+                mode = 0o755
+            elif rel.startswith(control_prefix):
+                src_mode = ctrl_modes.get(rel[len(control_prefix):])
+                if src_mode is not None and src_mode & 0o111:
+                    mode = 0o755
+            os.chmod(path, mode)
+
+
 def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
     """fnpack on Windows writes every file as 0666 (no exec bits). Rewrite the
     fpk's tar entries with correct modes: lifecycle scripts and the node binary
@@ -1295,6 +1069,62 @@ def _verify_fpk(fpk_path: Path) -> None:
         "checksum==md5(app.tgz))")
 
 
+def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
+    """Read-only package and signature-manifest checks; never rewrite a signed fpk."""
+    members: dict[str, tarfile.TarInfo]
+    with tarfile.open(fpk_path, "r:gz") as outer:
+        members = {m.name: m for m in outer.getmembers()}
+        required = ("META-INF/signature.json", "META-INF/checksums.json", "META-INF/developer.crt")
+        missing = [name for name in required if name not in members or members[name].size <= 0]
+        if missing:
+            raise BuildError("signed fpk is missing signing metadata: " + ", ".join(missing))
+        for name, member in members.items():
+            if name.startswith(("cmd/", "wizard/")) and member.isfile() and not member.mode & 0o111:
+                raise BuildError(f"signed fpk: lifecycle script {name} is not executable")
+        checksums_fh = outer.extractfile(members["META-INF/checksums.json"])
+        checksums = json.loads((checksums_fh.read() if checksums_fh else b"").decode("utf-8"))
+        entries = checksums.get("files") if isinstance(checksums, dict) else None
+        if not isinstance(entries, list) or not entries:
+            raise BuildError("signed fpk: META-INF/checksums.json has no files list")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise BuildError("signed fpk: unexpected checksum entry")
+            raw_path = entry.get("path")
+            expected = entry.get("sha256")
+            if not isinstance(raw_path, str) or not isinstance(expected, str):
+                raise BuildError("signed fpk: checksum entry lacks path or sha256")
+            name = raw_path.removeprefix("./")
+            member = members.get(name)
+            if member is None or not member.isfile():
+                raise BuildError(f"signed fpk: checksum entry points to missing file {raw_path}")
+            fh = outer.extractfile(member)
+            digest = hashlib.sha256()
+            while True:
+                block = fh.read(1 << 20) if fh is not None else b""
+                if not block:
+                    break
+                digest.update(block)
+            if digest.hexdigest().lower() != expected.lower():
+                raise BuildError(f"signed fpk: checksum mismatch for {raw_path}")
+
+        app_fh = outer.extractfile(members["app.tgz"])
+        if app_fh is None:
+            raise BuildError("signed fpk: cannot read app.tgz for mode checks")
+        ctrl_modes = _control_source_modes(control_src)
+        with tarfile.open(fileobj=app_fh, mode="r:gz") as inner:
+            imembers = {m.name: m for m in inner.getmembers()}
+            node = imembers.get(f"{APPNAME}/node/node")
+            if node is None or not node.mode & 0o111:
+                raise BuildError("signed fpk: packaged Node runtime is not executable")
+            for name, member in imembers.items():
+                if not name.startswith(f"{APPNAME}/control/") or not member.isfile():
+                    continue
+                src_mode = ctrl_modes.get(name[len(f"{APPNAME}/control/"):])
+                if src_mode is not None and src_mode & 0o111 and not member.mode & 0o111:
+                    raise BuildError(f"signed fpk: Control executable {name} lost its executable bit")
+    log("signed fpk check: OK (metadata, file checksums, executable modes)")
+
+
 def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
     """Snapshot every *.fpk under build/ and the repo root (mtime, size)."""
     out: dict[Path, tuple[float, int]] = {}
@@ -1310,6 +1140,13 @@ def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
     return out
 
 
+def _require_signed_fnpack(fnpack: str) -> None:
+    proc = subprocess.run([fnpack, "build", "--help"], capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode != 0 or "--cert" not in proc.stdout or "--key" not in proc.stdout:
+        raise BuildError("this fnpack does not support signing; install a version with --cert/--key")
+
+
 def stage_pack(ctx: dict) -> None:
     fnpack = find_or_get_fnpack(ctx)
     # fpk_version 通常由 assemble 设置；单独跑 --stage pack 时从 manifest 读取。
@@ -1321,46 +1158,93 @@ def stage_pack(ctx: dict) -> None:
             raise BuildError("cannot determine fpk version (run assemble first)")
         ctx["fpk_version"] = m.group(1)
 
-    log(f"running fnpack build --nosign --directory {FPK_ROOT}")
+    signing = ctx.get("signing")
+    if signing and os.name == "nt":
+        raise BuildError("signed builds require Linux/POSIX; Windows keeps the unsigned --nosign path")
+    if signing:
+        _require_signed_fnpack(fnpack)
+
     tmp_dir = BUILD_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(tmp_dir)
-    before = _scan_fpk_files()
-    proc = subprocess.run(
-        [fnpack, "build", "--nosign", "--directory", str(FPK_ROOT)],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, errors="replace",
-        env=env)
-    sys.stdout.write(proc.stdout)
-    sys.stderr.write(proc.stderr)
-    if proc.returncode != 0:
-        raise BuildError("fnpack build failed (see output above)")
-
-    # 只认 fnpack 本次新建/改写的文件（避免被历史残留包遮蔽或误删）。
-    after = _scan_fpk_files()
-    fresh = {p: meta for p, meta in after.items() if before.get(p) != meta}
-    if not fresh:
-        raise BuildError("fnpack reported success but produced no new/changed .fpk")
-    produced = max(fresh, key=lambda p: after[p][0])
-    final = BUILD_DIR / f"{APPNAME}-{ctx['fpk_version']}.fpk"
-    if produced.resolve() != final.resolve():
-        final.unlink(missing_ok=True)
-        shutil.move(str(produced), str(final))
-    # 清理 fnpack 本次产生的其他重复文件（不动历史文件）。
-    for p in fresh:
-        if p.resolve() != final.resolve() and p.exists():
-            p.unlink(missing_ok=True)
-    size_mb = final.stat().st_size / 1e6
-    log(f"built: {final.relative_to(REPO_ROOT)} ({size_mb:.1f} MB)")
-
-    # fnpack（尤其 Windows 版）把所有文件写成 0666、无可执行位：node 二进制、
-    # 生命周期脚本、control 可执行文件会因此无法运行。打包后重写 tar 权限。
     control_src = ctx.get("control_path")
     if not control_src:
         matches = sorted(CACHE_DIR.glob("strata-control-*-linux-x86_64.tar.gz"))
         control_src = matches[-1] if matches else None
-    _fix_fpk_permissions(final, control_src)
-    _verify_fpk(final)
+    control_src = Path(control_src) if control_src else None
+
+    canonical = BUILD_DIR / f"{APPNAME}-{ctx['fpk_version']}.fpk"
+    final = BUILD_DIR / (
+        f"{APPNAME}-{ctx['fpk_version']}-signed.fpk" if signing else canonical.name)
+    backup = canonical.with_name(canonical.name + ".unsigned-backup")
+    if backup.exists():
+        if canonical.exists():
+            backup.unlink()
+        else:
+            os.replace(backup, canonical)
+
+    if signing:
+        _prepare_signed_staged_modes(control_src)
+        final.unlink(missing_ok=True)
+
+    saved_unsigned = False
+    signed_ok = False
+    try:
+        if signing and canonical.exists():
+            os.replace(canonical, backup)
+            saved_unsigned = True
+        before = _scan_fpk_files()
+        if signing:
+            if signing.get("mode") == "imported":
+                log("running fnpack build with the imported developer certificate (signed)")
+                cmd = [fnpack, "build", "--directory", str(FPK_ROOT)]
+            else:
+                log("running fnpack build with explicit certificate files (signed)")
+                cmd = [fnpack, "build", "--key", signing["key"], "--cert", signing["cert"],
+                       "--directory", str(FPK_ROOT)]
+        else:
+            log(f"running fnpack build --nosign --directory {FPK_ROOT}")
+            cmd = [fnpack, "build", "--nosign", "--directory", str(FPK_ROOT)]
+        proc = subprocess.run(
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, errors="replace",
+            env=env)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            raise BuildError("fnpack build failed (see output above)")
+
+        # 只认 fnpack 本次新建/改写的文件（避免被历史残留包遮蔽或误删）。
+        after = _scan_fpk_files()
+        fresh = {p: meta for p, meta in after.items() if before.get(p) != meta}
+        if not fresh:
+            raise BuildError("fnpack reported success but produced no new/changed .fpk")
+        produced = max(fresh, key=lambda p: after[p][0])
+        if produced.resolve() != final.resolve():
+            final.unlink(missing_ok=True)
+            shutil.move(str(produced), str(final))
+        # 清理 fnpack 本次产生的其他重复文件（不动历史文件）。
+        for p in fresh:
+            if p.resolve() != final.resolve() and p.exists():
+                p.unlink(missing_ok=True)
+        size_mb = final.stat().st_size / 1e6
+        log(f"built: {final.relative_to(REPO_ROOT)} ({size_mb:.1f} MB)")
+
+        if signing:
+            # 签名后只读检查。任何 tar/manifest 改写都会破坏签名，绝不调用权限修正。
+            _verify_fpk(final)
+            _verify_signed_fpk(final, control_src)
+            signed_ok = True
+        else:
+            # fnpack（尤其 Windows 版）把所有文件写成 0666、无可执行位：node 二进制、
+            # 生命周期脚本、control 可执行文件会因此无法运行。打包后重写 tar 权限。
+            _fix_fpk_permissions(final, control_src)
+            _verify_fpk(final)
+    finally:
+        if signing and not signed_ok:
+            final.unlink(missing_ok=True)
+        if saved_unsigned and backup.exists():
+            os.replace(backup, canonical)
 
 
 # --------------------------------------------------------------------------
@@ -1798,6 +1682,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="also run the local smoke test (host + shim)")
     parser.add_argument("--cache", help=f"download cache dir (default: {CACHE_DIR})")
     parser.add_argument("--fnpack", help="path to the fnpack executable")
+    parser.add_argument("--sign", action="store_true",
+                        help="sign with the certificate imported by 'fnpack cert import' "
+                             "(Linux/POSIX only; default and cloud builds stay unsigned)")
+    parser.add_argument("--cert", metavar="CRT",
+                        help="explicit fnOS developer certificate (.crt); requires --key and Linux")
+    parser.add_argument("--key", metavar="KEY",
+                        help="private key matching --cert (.key); never uploaded")
     parser.add_argument("--no-feed-verify", action="store_true",
                         help="skip the strata-feed.json Ed25519 check (not recommended)")
     parser.add_argument("--force-download", action="store_true",
@@ -1811,11 +1702,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="path to a changelog file (markdown/plain); flattened "
                         "to one line and injected into the manifest changelog= field")
     args = parser.parse_args(argv)
+    if args.sign and (args.cert or args.key):
+        parser.error("--sign uses the imported certificate; do not combine it with --cert/--key")
+    if bool(args.cert) != bool(args.key):
+        parser.error("--cert and --key must be provided together")
+    signing = None
+    if args.sign or args.cert:
+        try:
+            signing = (prepare_signing(imported=True) if args.sign
+                       else prepare_signing(args.cert, args.key))
+        except BuildError as exc:
+            print(f"\nERROR: {exc}", file=sys.stderr)
+            return 1
 
     pins = load_pins()
     ctx: dict = {
         "pins": pins,
         "fnpack": args.fnpack,
+        "signing": signing,
         "no_feed_verify": args.no_feed_verify,
         "force_download": args.force_download,
         "no_download": args.no_download,

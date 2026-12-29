@@ -8,6 +8,13 @@ build/
 # 本地构建工具二进制（fnpack 等，由脚本自动下载）
 tools/fpk-build/bin/
 
+# 飞牛开发者签名材料：只放本地安全目录，绝不入库或上传 CI
+developer.key
+developer.crt
+*.pem
+*.pfx
+*.p12
+
 # Python
 __pycache__/
 *.pyc

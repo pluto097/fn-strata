@@ -30,13 +30,15 @@ python tools/fpk-build/build.py --smoke
    `fetch-node.sh`）、feed 元数据。
 2. **verify**：feed Ed25519 验签；Control SHA-256（与 SHA256SUMS.txt 交叉核对）；
    Node 归档 SHA-256（与 fetch-node.sh 记录值比对）。
-3. **build-ui**：`npm ci`（lock 未变时跳过）+ `vite build --base=./`，断言
-   dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`。
+3. **build-ui**：`npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码并先校验全部
+   fnOS 补丁锚点 → 应用补丁 → `npm run typecheck` → `vite build --base=./`，
+   断言 dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`。
 4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
    → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
    `npm pack @trimjs/web-app` 内置目录选择 SDK（失败仅警告）；`--changelog`
    注入 manifest `changelog=`；
-   合并模板 → `fnpack build --nosign`。
+   合并模板 → 默认 `fnpack build --nosign`；仅在 Linux 本地显式传 `--cert/--key`
+   时改为最终的签名打包。
 
 产物 `build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`），溯源见 `build/MANIFEST.txt` 与
 `app/fn-strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
@@ -130,6 +132,23 @@ git push origin main --tags
 ```
 
 可选：把 `build/fn-strata-*.fpk` 作为 GitHub Release 附件（仓库公开时他人可直接
-下载安装）。注意 `--nosign` 包仅供本地调试分发；若将来上架飞牛商店，需按
-fnOS 文档申请开发者证书并改用签名打包（管线已预留：去掉 `--nosign` 即可，
-证书配置见 <https://developer.fnnas.com/docs/quick-started/app-signing>）。
+下载安装）。自动构建和默认本地构建始终是 `--nosign` 的未签名包，仅供本地调试或
+第三方分发；不要把它当作已认证的商店包。
+
+**本地签名不经过 GitHub**：在 Linux 开发机先通过 `fnpack cert import -key …
+-crt …` 导入证书，之后执行下面的命令即可让 fnpack 直接使用已导入的默认证书
+（调用时不再传 `--nosign`）：
+
+```bash
+fnpack cert status
+python tools/fpk-build/build.py --version 0.2.45 --sign
+```
+
+输出 `build/fn-strata-<版本>-signed.fpk`，同时保留已有的未签名产物。签名由 fnpack
+最后一步执行，之后不再改写 tar 或 manifest；所以签名模式不会走 Windows 的打包后
+权限修正，Windows 本机会明确拒绝签名。也可不改 fnpack 的导入配置，显式传
+`--cert /安全目录/developer.crt --key /安全目录/developer.key`（与 `--sign` 互斥）。
+证书和私钥不要放进仓库、GitHub Secrets 或云端构建；云端 workflow 不传 `--sign`，
+保持未签名。`.crt` 是平台签发的证书，`.key` 是申请时生成并与之配对的私钥，仅有
+`.crt` 无法签名。证书申请与工具说明：
+<https://developer.fnnas.com/docs/quick-started/app-signing>。

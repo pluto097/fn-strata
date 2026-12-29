@@ -24,6 +24,13 @@ python tools/fpk-build/build.py --smoke
 # 注入 manifest changelog（压成一行；workflow 自动生成一行传它）
 python tools/fpk-build/build.py --changelog build/changelog.txt
 
+# 本地证书签名（仅 Linux/POSIX）：用 fnpack cert import 导入的默认证书
+python tools/fpk-build/build.py --version 0.2.45 --sign
+
+# 或显式指定另一组成对文件（不能与 --sign 同时使用）
+python tools/fpk-build/build.py --version 0.2.45 \
+  --cert /secure/developer.crt --key /secure/developer.key
+
 # 模板与打包环节的冒烟测试（假载荷，跳过 UI 构建）
 python tools/fpk-build/build.py --stub-payload
 
@@ -40,9 +47,9 @@ python tools/fpk-build/verify_release.py --selftest
 | --- | --- | --- |
 | fetch | git 稀疏克隆 Strata 源码（tag 钉定）；下载 Control tar.gz、nodejs.org Node、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
 | verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对） | 任意 |
-| build-ui | `npm ci`（lock 未变时跳过）+ `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
+| build-ui | `npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码 → 校验全部 fnOS 补丁锚点后应用 → `npm run typecheck` → `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
 | assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；`npm pack @trimjs/web-app` 内置目录选择 SDK 为 `app/shim/vendor/trim-sdk.js`（失败仅警告）；`--changelog` 注入 manifest `changelog=`；写版本与溯源 | 任意（图标需 Pillow；SDK 需 npm） |
-| pack | 调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；按“本次新建/改写”认领产物 | 任意（fnpack 有 Windows/Linux/macOS 版） |
+| pack | 默认调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；显式传 `--cert/--key` 时只在 POSIX 上准备权限并让 fnpack 直接签名 | 未签名任意；签名 Linux/POSIX |
 | smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
 
 ## 构件来源与校验
@@ -64,6 +71,18 @@ python tools/fpk-build/verify_release.py --selftest
 cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做完整性自检
 （条目、size、可执行位、checksum 一致性）——缺任何一步都会导致安装报
 “不是有效的 fpk 安装包”或运行时无法启动。
+
+**签名包不能再走上述修正**：`--sign` 会让 fnpack 使用先前通过
+`fnpack cert import -key … -crt …` 导入的默认证书，调用时不再传 `--nosign`；
+不传 `--sign` 时仍走下面的未签名路径。飞牛签名覆盖包内文件哈希，打包后改 tar 或 manifest
+会使签名失效。因此签名模式先在 Linux 暂存目录设好权限（生命周期脚本、Node、
+Control 可执行文件为 0755），再由 fnpack 写入 `META-INF` 并签名；之后只读取检查
+manifest、文件 SHA-256 和权限，不写回包。产物为
+`build/fn-strata-<版本>-signed.fpk`，不覆盖已有的未签名产物。Windows 版 fnpack
+无法保留 POSIX 权限，所以 Windows 上会在下载前拒绝签名参数，未签名路径不变。
+`--sign` 使用 fnpack 自己保存的导入材料；显式 `--cert/--key` 只从仓库外路径读取。
+材料不入库、不进 payload、不上传 CI；私钥不会写进产物或日志，公开证书仅由 fnpack
+按签名格式放进 `META-INF/developer.crt`。云端自动构建始终未签名，不传 `--sign`。
 
 **v3 (0.2.35-5) 要点**：`appname` 改为 `fn-strata`（payload 目录 `app/fn-strata`、prefix `/app/fn-strata`、
 产物 `fn-strata-<ver>.fpk`）；`cmd/main` 的 `STRATA_APP_VERSION` 取 `PAYLOAD-VERSION` 的所 `strata_version`
