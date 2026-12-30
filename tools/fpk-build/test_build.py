@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import subprocess
 import shutil
 import unittest
@@ -48,7 +50,8 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build, "FPK_ROOT", self.stage), \
                 mock.patch.object(build, "CACHE_DIR", self.root / "cache"), \
                 mock.patch.object(build, "find_or_get_fnpack", return_value="fnpack-test"), \
-                mock.patch.object(build, "_require_signed_fnpack"), \
+                mock.patch.object(build, "_require_signed_fnpack", return_value="1.3.4"), \
+                mock.patch.object(build, "_record_signed_fnpack"), \
                 mock.patch.object(build, "_prepare_signed_staged_modes") as modes, \
                 mock.patch.object(build, "_fix_fpk_permissions") as fix, \
                 mock.patch.object(build, "_verify_fpk") as verify, \
@@ -83,7 +86,8 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build, "FPK_ROOT", self.stage), \
                 mock.patch.object(build, "CACHE_DIR", self.root / "cache"), \
                 mock.patch.object(build, "find_or_get_fnpack", return_value="fnpack-test"), \
-                mock.patch.object(build, "_require_signed_fnpack"), \
+                mock.patch.object(build, "_require_signed_fnpack", return_value="1.3.4"), \
+                mock.patch.object(build, "_record_signed_fnpack"), \
                 mock.patch.object(build, "_prepare_signed_staged_modes") as modes, \
                 mock.patch.object(build, "_fix_fpk_permissions") as fix, \
                 mock.patch.object(build, "_verify_fpk"), \
@@ -115,7 +119,8 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build, "FPK_ROOT", self.stage), \
                 mock.patch.object(build, "CACHE_DIR", self.root / "cache"), \
                 mock.patch.object(build, "find_or_get_fnpack", return_value="fnpack-test"), \
-                mock.patch.object(build, "_require_signed_fnpack"), \
+                mock.patch.object(build, "_require_signed_fnpack", return_value="1.3.4"), \
+                mock.patch.object(build, "_record_signed_fnpack"), \
                 mock.patch.object(build, "_prepare_signed_staged_modes"), \
                 mock.patch.object(build, "_fix_fpk_permissions") as fix, \
                 mock.patch.object(build, "_verify_fpk"), \
@@ -169,7 +174,8 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build, "FPK_ROOT", self.stage), \
                 mock.patch.object(build, "CACHE_DIR", self.root / "cache"), \
                 mock.patch.object(build, "find_or_get_fnpack", return_value="fnpack-test"), \
-                mock.patch.object(build, "_require_signed_fnpack"), \
+                mock.patch.object(build, "_require_signed_fnpack", return_value="1.3.4"), \
+                mock.patch.object(build, "_record_signed_fnpack"), \
                 mock.patch.object(build, "_prepare_signed_staged_modes"), \
                 mock.patch.object(build, "_verify_fpk"), \
                 mock.patch.object(build, "_verify_signed_fpk", side_effect=build.BuildError("bad checksum")), \
@@ -179,6 +185,117 @@ class SignedPackTests(unittest.TestCase):
 
         self.assertFalse((self.build_dir / "fn-strata-0.2.45-signed.fpk").exists())
         self.assertEqual(self.canonical.read_bytes(), b"previous unsigned package")
+
+
+class FnpackSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(__file__).resolve().parents[2] / "build" / "tmp" / "test-fnpack-selection"
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.root.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.managed = self.root / "bin" / "fnpack"
+
+    def _signed_ctx(self):
+        return {"signing": {"mode": "imported"},
+                "pins": {"fnpack": {"version": "1.3.4"}}}
+
+    def test_signed_build_ignores_older_fnpack_on_path(self):
+        self.managed.parent.mkdir(parents=True)
+        self.managed.write_bytes(b"managed fnpack")
+        with mock.patch.object(build, "_managed_fnpack_path", return_value=self.managed), \
+                mock.patch.object(build, "_fnpack_help", return_value="Version 1.3.4\n"), \
+                mock.patch.object(build.shutil, "which", return_value="/usr/bin/old-fnpack"):
+            self.assertEqual(build.find_or_get_fnpack(self._signed_ctx()), str(self.managed))
+
+    def test_stale_managed_tool_is_replaced_even_if_path_has_fnpack(self):
+        self.managed.parent.mkdir(parents=True)
+        self.managed.write_bytes(b"stale 1.3.3")
+        downloaded = {}
+
+        def fake_get(url, dest):
+            downloaded["url"] = url
+            dest.write_bytes(b"fresh pinned fnpack")
+
+        with mock.patch.object(build, "_managed_fnpack_path", return_value=self.managed), \
+                mock.patch.object(build, "_fnpack_help", return_value="Version 1.3.3\n"), \
+                mock.patch.object(build, "_fnpack_platform_key", return_value="linux-amd64"), \
+                mock.patch.object(build.shutil, "which", return_value="/usr/bin/old-fnpack"), \
+                mock.patch.object(build, "http_get", side_effect=fake_get):
+            result = build.find_or_get_fnpack(self._signed_ctx())
+        self.assertEqual(result, str(self.managed))
+        self.assertEqual(self.managed.read_bytes(), b"fresh pinned fnpack")
+        self.assertIn("fnpack-1.3.4-linux-amd64", downloaded["url"])
+
+    def test_signed_build_never_falls_back_when_pin_missing_offline(self):
+        ctx = self._signed_ctx()
+        ctx["no_download"] = True
+        with mock.patch.object(build, "_managed_fnpack_path", return_value=self.managed), \
+                mock.patch.object(build.shutil, "which", return_value="/usr/bin/old-fnpack"):
+            with self.assertRaisesRegex(build.BuildError, "refusing to fall back"):
+                build.find_or_get_fnpack(ctx)
+
+    def test_explicit_fnpack_is_still_validated_by_pack(self):
+        ctx = self._signed_ctx()
+        ctx["fnpack"] = "/custom/fnpack"
+        self.assertEqual(build.find_or_get_fnpack(ctx), "/custom/fnpack")
+
+    def test_unsigned_build_keeps_path_preference(self):
+        with mock.patch.object(build.shutil, "which", return_value="/usr/bin/system-fnpack"):
+            self.assertEqual(build.find_or_get_fnpack({}), "/usr/bin/system-fnpack")
+
+    def test_signing_rejects_unpinned_version(self):
+        help_text = "Version 1.3.3\nFlags:\n  --cert\n  --key\n"
+        proc = subprocess.CompletedProcess([], 0, help_text, "")
+        with mock.patch.object(build.subprocess, "run", return_value=proc):
+            with self.assertRaisesRegex(build.BuildError, "require fnpack 1.3.4"):
+                build._require_signed_fnpack("/usr/bin/fnpack", "1.3.4")
+
+    def test_record_contains_real_version_and_binary_digest(self):
+        binary = self.root / "fnpack-1.3.4"
+        binary.write_bytes(b"official test bytes")
+        manifest = self.root / "MANIFEST.txt"
+        manifest.write_text("# fn-strata build manifest\n\nold=value\n", encoding="utf-8")
+        with mock.patch.object(build, "BUILD_DIR", self.root):
+            build._record_signed_fnpack(str(binary), "1.3.4")
+        text = manifest.read_text(encoding="utf-8")
+        self.assertIn("old=value", text)
+        self.assertIn("fnpack_version=1.3.4", text)
+        self.assertIn("fnpack_sha256=", text)
+        self.assertIn(f"fnpack_path={binary.resolve()}", text)
+
+
+class SignatureVerificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture = (Path(__file__).resolve().parent / "testdata"
+                   / "fnpack-1.3.4-signature.json")
+        cls.data = json.loads(fixture.read_text(encoding="utf-8"))
+        cls.cert = cls.data["certificate"].encode("ascii")
+        cls.checksums = cls.data["checksums"].encode("utf-8")
+        cls.signature = base64.b64decode(cls.data["signature"])
+        cls.message = (build.FNPACK_SIGNATURE_DOMAIN
+                       + cls.data["certificate_sha256"].encode("ascii")
+                       + b"\n" + cls.checksums)
+
+    def test_real_fnpack_signature_verifies(self):
+        build._verify_rsa_sha256(self.cert, self.data["certificate_sha256"],
+                                 self.message, self.signature)
+
+    def test_tampered_signing_input_is_rejected(self):
+        with self.assertRaisesRegex(build.BuildError, "RSA-SHA256 signature is INVALID"):
+            build._verify_rsa_sha256(self.cert, self.data["certificate_sha256"],
+                                     self.message + b" ", self.signature)
+
+    def test_certificate_fingerprint_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(build.BuildError, "certificate DER SHA-256"):
+            build._verify_rsa_sha256(self.cert, "0" * 64,
+                                     self.message, self.signature)
+
+    def test_noncanonical_archive_paths_are_rejected(self):
+        for name in ("../manifest", "/manifest", "cmd/../manifest", "cmd//main"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(build.BuildError, "non-canonical"):
+                    build._canonical_member_name(name)
 
 
 if __name__ == "__main__":
