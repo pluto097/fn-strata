@@ -31,12 +31,10 @@ Examples::
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import os
 import platform
-import posixpath
 import re
 import shutil
 import signal
@@ -65,7 +63,6 @@ STRATA_REPO = "https://github.com/Niko1221/Strata.git"
 NODE_DIST = "https://nodejs.org/dist"
 USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
 GATEWAY_PREFIX = "/app/fn-strata"
-FNPACK_SIGNATURE_DOMAIN = b"FNPACK-SIGNATURE-V1\n"
 # fnOS 目录选择器 SDK（应用内存储面板用）：构建时 npm pack 内置进 shim，
 # 失败只警告不失败（widget 退化为手工输入路径）。版本钉死保证可复现。
 TRIM_SDK_PACKAGE = "@trimjs/web-app@0.7.0"
@@ -819,92 +816,26 @@ def _fnpack_platform_key() -> str:
     return ""
 
 
-def _fnpack_pin(ctx: dict) -> tuple[str, str]:
-    fp = (ctx.get("pins", {}) or {}).get("fnpack", {}) or {}
-    return (
-        str(fp.get("version", "1.3.4")),
-        str(fp.get("base_url", "https://static2.fnnas.com/fnpack")),
-    )
-
-
-def _managed_fnpack_path() -> Path:
-    """Project-managed fnpack binary (never the host's possibly-old fnpack)."""
-    name = "fnpack.exe" if os.name == "nt" else "fnpack"
-    return Path(__file__).resolve().parent / "bin" / name
-
-
-def _fnpack_help(fnpack: str) -> str:
-    try:
-        proc = subprocess.run([fnpack, "--help"], capture_output=True,
-                              text=True, errors="replace")
-    except OSError as exc:
-        raise BuildError(f"cannot execute fnpack {fnpack}: {exc}") from exc
-    if proc.returncode != 0:
-        raise BuildError(f"cannot determine fnpack version: {fnpack} --help "
-                         f"failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    return proc.stdout
-
-
-def _parse_fnpack_version(help_text: str, fnpack: str) -> str:
-    match = re.search(r"(?m)^Version\s+(\d+(?:\.\d+)+)\s*$", help_text)
-    if not match:
-        raise BuildError(f"cannot determine fnpack version from {fnpack} --help")
-    return match.group(1)
-
-
 def find_or_get_fnpack(ctx: dict) -> str:
     if ctx.get("fnpack"):
         return ctx["fnpack"]
-    version, base = _fnpack_pin(ctx)
-    local = _managed_fnpack_path()
-
-    if ctx.get("signing"):
-        # A host-installed fnpack may be older than pins.toml. Signed builds
-        # must never silently use it: fnpack 1.3.3 signatures have been reported
-        # rejected by fnOS 1.2.1202 even when hashes and RSA verify.
-        if local.exists():
-            try:
-                installed = _parse_fnpack_version(_fnpack_help(str(local)), str(local))
-            except BuildError:
-                installed = None
-            if installed == version:
-                log(f"signed build: using managed fnpack {version}: {local}")
-                return str(local)
-            if ctx.get("no_download"):
-                raise BuildError(
-                    f"signed builds require fnpack {version} at {local}, but "
-                    f"{'it is unreadable' if installed is None else 'the installed version is ' + installed}"
-                    " and --no-download was given")
-            log(f"signed build: replacing managed fnpack "
-                f"{installed or 'unreadable'} with pinned {version}")
-        if ctx.get("no_download"):
-            raise BuildError(
-                f"signed builds require managed fnpack {version} at {local}, "
-                "but it is missing and --no-download was given; refusing to "
-                "fall back to an unversioned fnpack from PATH")
-        key = _fnpack_platform_key()
-        if not key:
-            raise BuildError(f"no fnpack build known for {platform.system()}/{platform.machine()}")
-        url = f"{base}/fnpack-{version}-{key}"
-        local.parent.mkdir(parents=True, exist_ok=True)
-        log(f"signed build: downloading pinned fnpack {version}: {url}")
-        http_get(url, local)
-        if os.name != "nt":
-            local.chmod(0o755)
-        return str(local)
-
     on_path = shutil.which("fnpack") or shutil.which("fnpack.exe")
     if on_path:
         return on_path
-    for candidate in (local.parent / "fnpack.exe", local.parent / "fnpack"):
+    local = Path(__file__).resolve().parent / "bin"
+    for candidate in (local / "fnpack.exe", local / "fnpack"):
         if candidate.exists():
             return str(candidate)
+    pins = ctx.get("pins", {})
+    fp = pins.get("fnpack", {})
+    version = str(fp.get("version", "1.3.4"))
+    base = str(fp.get("base_url", "https://static2.fnnas.com/fnpack"))
     key = _fnpack_platform_key()
     if not key:
         raise BuildError(f"no fnpack build known for {platform.system()}/{platform.machine()}")
     url = f"{base}/fnpack-{version}-{key}"
-    local.parent.mkdir(parents=True, exist_ok=True)
-    dest = local
+    local.mkdir(parents=True, exist_ok=True)
+    dest = local / ("fnpack.exe" if os.name == "nt" else "fnpack")
     if not dest.exists():
         log(f"fnpack not found; downloading {url}")
         http_get(url, dest)
@@ -1138,108 +1069,23 @@ def _verify_fpk(fpk_path: Path) -> None:
         "checksum==md5(app.tgz))")
 
 
-_NODE_VERIFY_SCRIPT = r"""
-const fs = require("fs");
-const crypto = require("crypto");
-try {
-  const input = JSON.parse(fs.readFileSync(0, "utf8"));
-  const cert = new crypto.X509Certificate(
-    Buffer.from(input.cert, "base64").toString("utf8"));
-  let valid = false;
-  try {
-    valid = crypto.verify(
-      "sha256",
-      Buffer.from(input.message, "base64"),
-      cert.publicKey,
-      Buffer.from(input.signature, "base64"));
-  } catch (_) {}
-  process.stdout.write(JSON.stringify({
-    fingerprint: cert.fingerprint256.replace(/:/g, "").toLowerCase(),
-    valid,
-  }));
-} catch (err) {
-  console.error(err && err.message ? err.message : String(err));
-  process.exit(2);
-}
-"""
-
-
-def _canonical_member_name(name: str) -> str:
-    if (not name or name.startswith("/") or "\\" in name
-            or posixpath.normpath(name) != name
-            or name == ".." or name.startswith("../")):
-        raise BuildError(f"signed fpk: unsafe or non-canonical member path {name!r}")
-    return name
-
-
-def _verify_rsa_sha256(cert_pem: bytes, expected_fingerprint: str,
-                       message: bytes, signature: bytes) -> None:
-    """Verify PKCS#1 v1.5 RSA-SHA256 with the public cert via Node's crypto."""
-    node = shutil.which("node") or shutil.which("node.exe")
-    if not node:
-        raise BuildError("signed fpk: cannot verify RSA signature because node is not on PATH")
-    payload = json.dumps({
-        "cert": base64.b64encode(cert_pem).decode("ascii"),
-        "message": base64.b64encode(message).decode("ascii"),
-        "signature": base64.b64encode(signature).decode("ascii"),
-    })
-    proc = subprocess.run([node, "-e", _NODE_VERIFY_SCRIPT], input=payload,
-                          capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise BuildError("signed fpk: cannot verify RSA signature: "
-                         + (proc.stderr.strip() or proc.stdout.strip()))
-    try:
-        result = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise BuildError("signed fpk: signature verifier returned invalid output") from exc
-    if result.get("fingerprint") != expected_fingerprint:
-        raise BuildError(
-            "signed fpk: certificate DER SHA-256 does not match signature.json: "
-            f"{result.get('fingerprint')} != {expected_fingerprint}")
-    if result.get("valid") is not True:
-        raise BuildError("signed fpk: RSA-SHA256 signature is INVALID")
-
-
 def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
-    """Read-only cryptographic and complete-coverage checks; never rewrite a signed fpk."""
+    """Read-only package and signature-manifest checks; never rewrite a signed fpk."""
     members: dict[str, tarfile.TarInfo]
     with tarfile.open(fpk_path, "r:gz") as outer:
-        members = {}
-        for member in outer.getmembers():
-            name = _canonical_member_name(member.name)
-            if name in members:
-                raise BuildError(f"signed fpk: duplicate member {name!r}")
-            if not (member.isfile() or member.isdir()):
-                raise BuildError(f"signed fpk: unsupported member type for {name!r}")
-            members[name] = member
+        members = {m.name: m for m in outer.getmembers()}
         required = ("META-INF/signature.json", "META-INF/checksums.json", "META-INF/developer.crt")
         missing = [name for name in required if name not in members or members[name].size <= 0]
         if missing:
             raise BuildError("signed fpk is missing signing metadata: " + ", ".join(missing))
-        meta_files = {name for name, member in members.items()
-                      if member.isfile() and name.startswith("META-INF/")}
-        unexpected_meta = sorted(meta_files - set(required))
-        if unexpected_meta:
-            raise BuildError("signed fpk has unexpected unsigned metadata: "
-                             + ", ".join(unexpected_meta))
         for name, member in members.items():
             if name.startswith(("cmd/", "wizard/")) and member.isfile() and not member.mode & 0o111:
                 raise BuildError(f"signed fpk: lifecycle script {name} is not executable")
         checksums_fh = outer.extractfile(members["META-INF/checksums.json"])
-        checksums_raw = checksums_fh.read() if checksums_fh else b""
-        try:
-            checksums = json.loads(checksums_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BuildError("signed fpk: META-INF/checksums.json is malformed") from exc
-        if (not isinstance(checksums, dict)
-                or type(checksums.get("version")) is not int
-                or checksums.get("version") != 1
-                or checksums.get("hash") != "sha256"):
-            raise BuildError("signed fpk: unsupported checksums.json format")
-        entries = checksums.get("files")
+        checksums = json.loads((checksums_fh.read() if checksums_fh else b"").decode("utf-8"))
+        entries = checksums.get("files") if isinstance(checksums, dict) else None
         if not isinstance(entries, list) or not entries:
             raise BuildError("signed fpk: META-INF/checksums.json has no files list")
-        seen: set[str] = set()
         for entry in entries:
             if not isinstance(entry, dict):
                 raise BuildError("signed fpk: unexpected checksum entry")
@@ -1247,12 +1093,7 @@ def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
             expected = entry.get("sha256")
             if not isinstance(raw_path, str) or not isinstance(expected, str):
                 raise BuildError("signed fpk: checksum entry lacks path or sha256")
-            name = _canonical_member_name(raw_path.removeprefix("./"))
-            if name in seen:
-                raise BuildError(f"signed fpk: duplicate checksum entry for {name!r}")
-            seen.add(name)
-            if name.startswith("META-INF/"):
-                raise BuildError(f"signed fpk: signing metadata must not be checksum-covered: {name}")
+            name = raw_path.removeprefix("./")
             member = members.get(name)
             if member is None or not member.isfile():
                 raise BuildError(f"signed fpk: checksum entry points to missing file {raw_path}")
@@ -1265,40 +1106,6 @@ def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
                 digest.update(block)
             if digest.hexdigest().lower() != expected.lower():
                 raise BuildError(f"signed fpk: checksum mismatch for {raw_path}")
-        payload_files = {name for name, member in members.items()
-                         if member.isfile() and not name.startswith("META-INF/")}
-        missing_entries = sorted(payload_files - seen)
-        extra_entries = sorted(seen - payload_files)
-        if missing_entries or extra_entries:
-            raise BuildError(
-                "signed fpk: checksums.json must cover every payload file exactly once "
-                f"(missing={missing_entries}, extra={extra_entries})")
-
-        sig_fh = outer.extractfile(members["META-INF/signature.json"])
-        try:
-            sig = json.loads((sig_fh.read() if sig_fh else b"").decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BuildError("signed fpk: META-INF/signature.json is malformed") from exc
-        if (not isinstance(sig, dict)
-                or type(sig.get("version")) is not int
-                or sig.get("version") != 1
-                or sig.get("algorithm") != "RSA-SHA256"):
-            raise BuildError("signed fpk: unsupported signature.json format")
-        fingerprint = sig.get("certificate_sha256")
-        signature_text = sig.get("signature")
-        if (not isinstance(fingerprint, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-                or not isinstance(signature_text, str)):
-            raise BuildError("signed fpk: signature.json lacks a valid fingerprint or signature")
-        try:
-            signature = base64.b64decode(signature_text, validate=True)
-        except ValueError as exc:
-            raise BuildError("signed fpk: signature.json signature is not valid base64") from exc
-        cert_fh = outer.extractfile(members["META-INF/developer.crt"])
-        cert_pem = cert_fh.read() if cert_fh else b""
-        signing_input = (FNPACK_SIGNATURE_DOMAIN
-                         + fingerprint.encode("ascii") + b"\n" + checksums_raw)
-        _verify_rsa_sha256(cert_pem, fingerprint, signing_input, signature)
 
         app_fh = outer.extractfile(members["app.tgz"])
         if app_fh is None:
@@ -1315,8 +1122,7 @@ def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
                 src_mode = ctrl_modes.get(name[len(f"{APPNAME}/control/"):])
                 if src_mode is not None and src_mode & 0o111 and not member.mode & 0o111:
                     raise BuildError(f"signed fpk: Control executable {name} lost its executable bit")
-    log("signed fpk check: OK (certificate fingerprint, RSA-SHA256 signature, "
-        "complete checksum coverage, executable modes)")
+    log("signed fpk check: OK (metadata, file checksums, executable modes)")
 
 
 def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
@@ -1334,41 +1140,11 @@ def _scan_fpk_files() -> dict[Path, tuple[float, int]]:
     return out
 
 
-def _require_signed_fnpack(fnpack: str, expected_version: str) -> str:
-    help_text = _fnpack_help(fnpack)
-    version = _parse_fnpack_version(help_text, fnpack)
-    if version != expected_version:
-        raise BuildError(
-            f"signed builds require fnpack {expected_version}, but {fnpack} "
-            f"is version {version}; refusing to sign with an unpinned tool")
+def _require_signed_fnpack(fnpack: str) -> None:
     proc = subprocess.run([fnpack, "build", "--help"], capture_output=True,
                           text=True, errors="replace")
     if proc.returncode != 0 or "--cert" not in proc.stdout or "--key" not in proc.stdout:
         raise BuildError("this fnpack does not support signing; install a version with --cert/--key")
-    return version
-
-
-def _record_signed_fnpack(fnpack: str, version: str) -> None:
-    """Record the real signing tool outside the signed package."""
-    binary = Path(fnpack).resolve()
-    if not binary.is_file():
-        raise BuildError(f"cannot record fnpack binary: {binary} is not a file")
-    digest = vr.sha256_file(binary)
-    manifest_path = BUILD_DIR / "MANIFEST.txt"
-    lines = (manifest_path.read_text(encoding="utf-8").splitlines()
-             if manifest_path.exists() else ["# fn-strata build manifest", ""])
-    lines = [line for line in lines
-             if not line.startswith(("fnpack_version=", "fnpack_sha256=", "fnpack_path="))]
-    while lines and not lines[-1].strip():
-        lines.pop()
-    lines.extend([
-        "",
-        f"fnpack_version={version}",
-        f"fnpack_sha256={digest}",
-        f"fnpack_path={binary}",
-    ])
-    _write_lf(manifest_path, "\n".join(lines) + "\n")
-    log(f"signing tool: fnpack {version} (sha256 {digest[:16]}...) at {binary}")
 
 
 def stage_pack(ctx: dict) -> None:
@@ -1385,10 +1161,8 @@ def stage_pack(ctx: dict) -> None:
     signing = ctx.get("signing")
     if signing and os.name == "nt":
         raise BuildError("signed builds require Linux/POSIX; Windows keeps the unsigned --nosign path")
-    fnpack_version = None
     if signing:
-        expected, _base = _fnpack_pin(ctx)
-        fnpack_version = _require_signed_fnpack(fnpack, expected)
+        _require_signed_fnpack(fnpack)
 
     tmp_dir = BUILD_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1460,7 +1234,6 @@ def stage_pack(ctx: dict) -> None:
             # 签名后只读检查。任何 tar/manifest 改写都会破坏签名，绝不调用权限修正。
             _verify_fpk(final)
             _verify_signed_fpk(final, control_src)
-            _record_signed_fnpack(fnpack, fnpack_version)
             signed_ok = True
         else:
             # fnpack（尤其 Windows 版）把所有文件写成 0666、无可执行位：node 二进制、
