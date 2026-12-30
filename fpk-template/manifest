@@ -1,4 +1,4 @@
-appname=fn-strata
+appname=com.pluto097.strata
 version=0.2.45
 display_name=Strata
 desc=在 NAS 上本地运行大模型：聊天、模型库、引擎管理、OpenAI 兼容 API 与飞牛 NAS 文件夹选择。基于 Strata 官方构件。第三方打包，非Strata官方发行版本。
@@ -7,7 +7,7 @@ maintainer_url=https://github.com/pluto097/fn-strata
 source=thirdparty
 platform=x86
 desktop_uidir=ui
-desktop_applaunchname=fn-strata.main
+desktop_applaunchname=com.pluto097.strata.main
 os_min_version=1.1.3100
 micro_app=true
 changelog=适配 Strata 0.2.45：聊天文件夹、模型导入、模型目录与技能导入统一支持飞牛 NAS 文件夹选择；新增本地开发者证书签名构建。

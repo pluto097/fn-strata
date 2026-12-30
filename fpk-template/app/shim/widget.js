@@ -1,7 +1,7 @@
 /* Strata for fnOS — 应用内面板（并入官方侧栏「更多」菜单的对话框）
  *
  * 由 gateway shim 注入官方 UI（gateway.mjs 的 ADAPTER/WIDGET_TAG），仅网关入口
- * （/app/fn-strata）可见；8791 端口入口没有。功能：
+ * （/app/com.pluto097.strata）可见；8791 端口入口没有。功能：
  *   - 应用更新：检查本仓库 GitHub Release feed → 下载安装包（进度条 + sha256 校验）；
  *     不再应用内安装——下载完显示文件位置，去 fnOS 应用中心手动安装。首次下载
  *     提示选保存目录（之后沿用，可在「存储位置」改）；另有「前往 Releases」按钮。
@@ -18,7 +18,7 @@
   if (window.__FNOS_WIDGET_LOADED__) return;
   window.__FNOS_WIDGET_LOADED__ = true;
 
-  var P = (window.__FNOS_PREFIX__ || '/app/fn-strata') + '/__fnos/';
+  var P = (window.__FNOS_PREFIX__ || '/app/com.pluto097.strata') + '/__fnos/';
 
   function api(path, opts) {
     return fetch(P + path, opts).then(function (r) {
@@ -559,7 +559,7 @@
     ensureSdk().then(function (TrimApp) {
       if (!TrimApp) { manual(); return; }
       var sdk;
-      try { sdk = new TrimApp({ appName: 'fn-strata' }); }
+      try { sdk = new TrimApp({ appName: 'com.pluto097.strata' }); }
       catch (e) { manual(); return; }
       var p;
       try {

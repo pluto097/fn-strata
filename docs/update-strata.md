@@ -18,7 +18,7 @@ python tools/fpk-build/build.py --smoke
 并按 Strata 版本分区缓存 feed / 签名 / SHA256SUMS / update_keys / 图标（`build/cache/meta/v<版本>/`）——
 新版本不会命中旧缓存。
 
-**版本号规则**：新 Strata 版本默认就是**纯 Strata 版本号**（如 0.2.36 → `fn-strata-0.2.36.fpk`，无 `-8`/`-1` 后缀）。
+**版本号规则**：新 Strata 版本默认就是**纯 Strata 版本号**（如 0.2.36 → `com.pluto097.strata-0.2.36.fpk`，无 `-8`/`-1` 后缀）。
 只有同一 Strata 版本需要重新打包（模板/脚本改动）时才用修订后缀 `-<rev>`：`pins.toml` 的
 `[fpk] rev` 只对 `rev_for` 指定的版本生效（现在 rev=2、rev_for=0.2.40 → 0.2.40-2）；上游发新版
 （0.2.41）时自动回到 0。同版本重建：把 `rev` 加 1，或 workflow 手动填 `rev`，或命令行 `--rev N`。
@@ -34,14 +34,14 @@ python tools/fpk-build/build.py --smoke
    fnOS 补丁锚点 → 应用补丁 → `npm run typecheck` → `vite build --base=./`，
    断言 dist 资源为相对路径；把硬编码根绝对资源路径（`/icons/*` 等）改写成 `./…`。
 4. **assemble**：官方 server 源码（原样）+ 重建 dist + Node 二进制 + Control
-   → `app/fn-strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
+   → `app/com.pluto097.strata/{host,node,control}`；用官方 `icon.png` 生成 64/256 图标；
    `npm pack @trimjs/web-app` 内置目录选择 SDK（失败仅警告）；`--changelog`
    注入 manifest `changelog=`；
    合并模板 → 默认 `fnpack build --nosign`；仅在 Linux 本地显式传 `--cert/--key`
    时改为最终的签名打包。
 
-产物 `build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`），溯源见 `build/MANIFEST.txt` 与
-`app/fn-strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
+产物 `build/com.pluto097.strata-<版本>.fpk`（同版本重建才带 `-<rev>`），溯源见 `build/MANIFEST.txt` 与
+`app/com.pluto097.strata/PAYLOAD-VERSION`（各构件 SHA-256、源码 commit、版本）。
 
 ## GitHub Actions 自动构建
 
@@ -52,7 +52,7 @@ python tools/fpk-build/build.py --smoke
   tag = `fn-strata-<fpk版本>`；本仓库已有该 tag 的 GitHub Release**且** assets 里有
   `fn-strata-update.json` → 跳过（release 存在但缺 feed 时会重建并补上，自愈）；
 - 否则：Ed25519 自检 → `build.py --version <v> --rev <rev>` → smoke →
-  upload-artifact → `gh release create`（附 `fn-strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
+  upload-artifact → `gh release create`（附 `com.pluto097.strata-*.fpk` + `MANIFEST.txt`，`--latest`）。
 - 随后 `gh release upload --clobber` 追加 `fn-strata-update.json`（应用内更新
   feed，见下节）；changelog 由 workflow 自动生成一行并 `--changelog` 传入构建。
 - 手动：Actions → **Auto build fpk (Strata latest)** → Run workflow（inputs：`strata_version`、`rev`、`force`）。
@@ -110,7 +110,7 @@ python tools/fpk-build/build.py --smoke
 1. 构建日志无 ERROR；`build/MANIFEST.txt` 校验链完整（feed 验签 OK、control/
    node SHA-256 OK）。
 2. 可选：`--smoke` 本地冒烟（host 起服务、dist 相对路径、shim 代理 + 注入断言）。
-3. 测试机升级安装：`appcenter-cli install-fpk build/fn-strata-<新>.fpk`。
+3. 测试机升级安装：`appcenter-cli install-fpk build/com.pluto097.strata-<新>.fpk`。
 4. 抽查：网关入口 UI 打开、聊天流式输出、引擎/模型可用、`/v1` 可用、停止后
    显存释放、聊天记录保留。
 5. 若上游改了布局（build.py 会断言 `app/host/package.json`、`server/index.mjs`、
@@ -121,6 +121,8 @@ python tools/fpk-build/build.py --smoke
 
 - 用户数据（聊天记录、设置、模型、引擎组件）都在 `@apphome`/`@appdata`/数据
   共享卷，不在 `target`，升级天然保留。
+- 当前包名是 `com.pluto097.strata`。它不会自动沿用旧 `fn-strata` 的应用目录或
+  数据卷；更换包名属于新应用身份，旧数据需另行迁移。
 - Strata 大版本间若需要数据迁移（如旧目录布局），由官方 Control 的迁移机制
   处理（参见上游 DOCKER.md 的旧版迁移说明），fpk 层不做额外迁移。
 
@@ -131,7 +133,7 @@ git tag -a fpk-0.2.40-1 -m "Strata 0.2.40"
 git push origin main --tags
 ```
 
-可选：把 `build/fn-strata-*.fpk` 作为 GitHub Release 附件（仓库公开时他人可直接
+可选：把 `build/com.pluto097.strata-*.fpk` 作为 GitHub Release 附件（仓库公开时他人可直接
 下载安装）。自动构建和默认本地构建始终是 `--nosign` 的未签名包，仅供本地调试或
 第三方分发；不要把它当作已认证的商店包。
 
@@ -144,7 +146,7 @@ fnpack cert status
 python tools/fpk-build/build.py --version 0.2.45 --sign
 ```
 
-输出 `build/fn-strata-<版本>-signed.fpk`，同时保留已有的未签名产物。签名由 fnpack
+输出 `build/com.pluto097.strata-<版本>-signed.fpk`，同时保留已有的未签名产物。签名由 fnpack
 最后一步执行，之后不再改写 tar 或 manifest；所以签名模式不会走 Windows 的打包后
 权限修正，Windows 本机会明确拒绝签名。也可不改 fnpack 的导入配置，显式传
 `--cert /安全目录/developer.crt --key /安全目录/developer.key`（与 `--sign` 互斥）。

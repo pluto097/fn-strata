@@ -24,10 +24,10 @@ if [ -z "$APPCLI" ]; then
   done
 fi
 SUDOERS_OK=0
-SFD="/etc/sudoers.d/90-fn-strata-appcenter"
+SFD="/etc/sudoers.d/90-com.pluto097.strata-appcenter"
 if [ -n "$APPCLI" ] && [ -n "${TRIM_USERNAME:-}" ]; then
   if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
-    printf '%s ALL=(root) NOPASSWD: %s install-fpk *, %s stop fn-strata, %s start fn-strata, %s restart fn-strata\n' \
+    printf '%s ALL=(root) NOPASSWD: %s install-fpk *, %s stop com.pluto097.strata, %s start com.pluto097.strata, %s restart com.pluto097.strata\n' \
       "$TRIM_USERNAME" "$APPCLI" "$APPCLI" "$APPCLI" "$APPCLI" > "$SFD" 2>/dev/null
     if [ -f "$SFD" ]; then
       chmod 440 "$SFD" 2>/dev/null || true
@@ -50,7 +50,7 @@ log "update.conf: appcenter-cli=${APPCLI:-none} sudoers_ok=${SUDOERS_OK}"
   echo "appname=${TRIM_APPNAME}"
   echo "version=${TRIM_APPVER:-unknown}"
   echo "previous_version=${TRIM_OLD_APPVER:-unknown}"
-  echo "strata_version=$(cat "${TRIM_APPDEST}/fn-strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
+  echo "strata_version=$(cat "${TRIM_APPDEST}/com.pluto097.strata/PAYLOAD-VERSION" 2> /dev/null || echo unknown)"
   echo "upgraded_at=$(date '+%Y-%m-%d %H:%M:%S')"
 } > "${TRIM_PKGETC}/install-meta.conf" 2> /dev/null
 

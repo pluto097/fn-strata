@@ -10,7 +10,7 @@
 ## 功能
 
 - 官方 Web UI：聊天、模型库、引擎管理、图片识别、自动调优等
-- 统一网关入口 `/app/fn-strata`，复用 NAS 登录态
+- 统一网关入口 `/app/com.pluto097.strata`，复用 NAS 登录态
 - 飞牛 NAS 文件夹选择：聊天目录、模型目录、模型导入、技能导入
 - OpenAI / Anthropic 兼容 API：`/v1`，端口 8791，可配置 API Key
 - 引擎与模型首次使用时按显卡下载，支持断点续传和完整性校验
@@ -28,7 +28,7 @@ python tools/fpk-build/build.py --rev 1         # 同版本重新打包
 python tools/fpk-build/build.py --smoke         # 追加本地冒烟测试
 ```
 
-默认产物为 `build/fn-strata-<版本>.fpk`。版本号跟随 Strata；同一版本重建才加 `--rev` 后缀。构建会固定上游 tag，校验源码和官方构件，然后应用 fnOS UI 补丁、执行类型检查、构建前端并用 fnpack 打包。
+默认产物为 `build/com.pluto097.strata-<版本>.fpk`。版本号跟随 Strata；同一版本重建才加 `--rev` 后缀。构建会固定上游 tag，校验源码和官方构件，然后应用 fnOS UI 补丁、执行类型检查、构建前端并用 fnpack 打包。
 
 ### 本地签名（Linux）
 
@@ -40,7 +40,7 @@ python tools/fpk-build/build.py --version 0.2.45 --sign
 ```
 
 - `--sign` 使用 fnpack 已导入的证书，调用 `fnpack build` 时不再传 `--nosign`
-- 产物为 `build/fn-strata-<版本>-signed.fpk`，不覆盖未签名包
+- 产物为 `build/com.pluto097.strata-<版本>-signed.fpk`，不覆盖未签名包
 - 也可显式传 `--cert 证书.crt --key 私钥.key`，不能与 `--sign` 同时使用
 - 仅支持 Linux/POSIX；Windows 版 fnpack 会丢失可执行位，无法生成有效签名包
 - 私钥不要放进仓库或上传 GitHub；签名后不再改写包
@@ -52,16 +52,16 @@ python tools/fpk-build/build.py --version 0.2.45 --sign
 ## 安装
 
 ```bash
-appcenter-cli install-fpk build/fn-strata-<版本>.fpk
+appcenter-cli install-fpk build/com.pluto097.strata-<版本>.fpk
 ```
 
 也可在 fnOS 应用中心手动安装。未签名包会提示“未经验证”，属正常现象。
 
 ## 首次使用
 
-1. 打开桌面 Strata，进入 `http://<NAS>/app/fn-strata`。
+1. 打开桌面 Strata，进入 `http://<NAS>/app/com.pluto097.strata`。
 2. 按界面提示下载匹配显卡的引擎和模型。
-3. 默认模型目录为 `/vol1/@appshare/fn-strata/data/models`，可在「设置 → 存储 → 模型文件夹」修改。数据卷外的目录需先在 fnOS 应用设置中授权。
+3. 默认模型目录为 `/vol1/@appshare/com.pluto097.strata/data/models`，可在「设置 → 存储 → 模型文件夹」修改。数据卷外的目录需先在 fnOS 应用设置中授权。
 4. 外部工具使用 API 时，在界面中设置 API Key，Base URL 填 `http://<NAS IP>:8791/v1`。
 
 8791 端口面向局域网开放，不要映射到公网；对外提供 API 时务必设置 API Key。
@@ -70,26 +70,26 @@ appcenter-cli install-fpk build/fn-strata-<版本>.fpk
 
 | 数据 | 位置 |
 | --- | --- |
-| 设置、聊天记录 | `/vol1/@apphome/fn-strata/.strata` |
-| 引擎组件、工作区 | `/vol1/@appshare/fn-strata/data/` |
-| 模型（默认） | `/vol1/@appshare/fn-strata/data/models` |
-| 日志、PID、临时文件 | `/vol1/@appdata/fn-strata` |
+| 设置、聊天记录 | `/vol1/@apphome/com.pluto097.strata/.strata` |
+| 引擎组件、工作区 | `/vol1/@appshare/com.pluto097.strata/data/` |
+| 模型（默认） | `/vol1/@appshare/com.pluto097.strata/data/models` |
+| 日志、PID、临时文件 | `/vol1/@appdata/com.pluto097.strata` |
 
 ## 更新
 
 ```bash
 python tools/fpk-build/build.py
-appcenter-cli install-fpk build/fn-strata-<版本>.fpk
+appcenter-cli install-fpk build/com.pluto097.strata-<版本>.fpk
 ```
 
 应用内「设置 → 关于 → 更新」保持官方行为；fnOS 安装包通过应用中心或「更多 → 检查应用更新…」更新。升级安装保留数据。版本配置见 [pins.toml](tools/fpk-build/pins.toml)，流程见 [更新指南](docs/update-strata.md)。
 
 ## 常见问题
 
-- **入口拒绝连接**：确认应用为“运行中”，查看 `/var/apps/fn-strata/var/host.log`。端口占用时按应用提示处理。
+- **入口拒绝连接**：确认应用为“运行中”，查看 `/var/apps/com.pluto097.strata/var/host.log`。端口占用时按应用提示处理。
 - **已有模型仍提示下载**：把文件放入默认模型目录，或使用“Use model files I have”检查缺失文件；只下载缺少的部分。
 - **GPU 权限不足**：见 [fnOS 集成说明](docs/fnos-integration.md) 的「GPU 权限」。
-- **旧 `strata` 应用占用端口**：先卸载旧 `strata` 再安装 `fn-strata`；旧数据不会自动迁移。
+- **旧 `strata` / `fn-strata` 应用占用端口**：先卸载旧应用再安装 `com.pluto097.strata`；新包名不会自动接管旧应用目录或迁移旧数据。
 
 ## 文档与许可
 

@@ -37,7 +37,7 @@
     return ensureSdk().then(function (TrimApp) {
       if (!TrimApp) return unavailable();
       var sdk;
-      try { sdk = new TrimApp({ appName: 'fn-strata' }); }
+      try { sdk = new TrimApp({ appName: 'com.pluto097.strata' }); }
       catch (e) { return unavailable(); }
       // @trimjs/web-app 0.7.0 的 web pickUserFile 只接受至多一个 sidebarGroup 且必须是
       // ['myFiles']（传多个直接 code=1）；不传走选择器默认，兼容性最好。

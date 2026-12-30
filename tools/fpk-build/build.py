@@ -64,13 +64,13 @@ FPK_ROOT = BUILD_DIR / "fpk-root"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
 NODE_DIST = "https://nodejs.org/dist"
 USER_AGENT = "fn-strata-build/2.0 (+https://github.com/pluto097/fn-strata)"
-GATEWAY_PREFIX = "/app/fn-strata"
+# 注册包名 / 应用唯一标识。Linux 包用户不含点号，单独写在 config/privilege。
+APPNAME = "com.pluto097.strata"
+GATEWAY_PREFIX = f"/app/{APPNAME}"
 FNPACK_SIGNATURE_DOMAIN = b"FNPACK-SIGNATURE-V1\n"
 # fnOS 目录选择器 SDK（应用内存储面板用）：构建时 npm pack 内置进 shim，
 # 失败只警告不失败（widget 退化为手工输入路径）。版本钉死保证可复现。
 TRIM_SDK_PACKAGE = "@trimjs/web-app@0.7.0"
-# 载荷目录 / 产物名沿用新的 appname（fn-strata）：避免与旧的 "strata" 应用冲突。
-APPNAME = "fn-strata"
 # 官方应用图标（Tauri icons/icon.png）：fnOS 包图标 / 桌面入口图标源。
 OFFICIAL_ICON_NAME = "strata-app-icon.png"
 

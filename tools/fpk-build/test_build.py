@@ -24,7 +24,7 @@ class SignedPackTests(unittest.TestCase):
         self.build_dir.mkdir()
         self.stage = self.root / "fpk-root"
         self.stage.mkdir()
-        self.canonical = self.build_dir / "fn-strata-0.2.45.fpk"
+        self.canonical = self.build_dir / "com.pluto097.strata-0.2.45.fpk"
 
     def _ctx(self):
         return {
@@ -59,7 +59,7 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build.subprocess, "run", side_effect=fake_run):
             build.stage_pack(self._ctx())
 
-        signed = self.build_dir / "fn-strata-0.2.45-signed.fpk"
+        signed = self.build_dir / "com.pluto097.strata-0.2.45-signed.fpk"
         self.assertEqual(signed.read_bytes(), b"new signed package")
         self.assertEqual(self.canonical.read_bytes(), b"previous unsigned package")
         self.assertIn("--key", calls["cmd"])
@@ -95,7 +95,7 @@ class SignedPackTests(unittest.TestCase):
                 mock.patch.object(build.subprocess, "run", side_effect=fake_run):
             build.stage_pack(ctx)
 
-        signed = self.build_dir / "fn-strata-0.2.45-signed.fpk"
+        signed = self.build_dir / "com.pluto097.strata-0.2.45-signed.fpk"
         self.assertEqual(signed.read_bytes(), b"new imported-cert signed package")
         self.assertEqual(calls["cmd"][:3], ["fnpack-test", "build", "--directory"])
         self.assertNotIn("--nosign", calls["cmd"])
@@ -107,7 +107,7 @@ class SignedPackTests(unittest.TestCase):
 
     def test_failed_signed_pack_leaves_no_signed_artifact_and_restores_unsigned(self):
         self.canonical.write_bytes(b"previous unsigned package")
-        signed = self.build_dir / "fn-strata-0.2.45-signed.fpk"
+        signed = self.build_dir / "com.pluto097.strata-0.2.45-signed.fpk"
         signed.write_bytes(b"stale signed package")
 
         def fake_run(cmd, **kwargs):
@@ -183,7 +183,7 @@ class SignedPackTests(unittest.TestCase):
             with self.assertRaisesRegex(build.BuildError, "bad checksum"):
                 build.stage_pack(self._ctx())
 
-        self.assertFalse((self.build_dir / "fn-strata-0.2.45-signed.fpk").exists())
+        self.assertFalse((self.build_dir / "com.pluto097.strata-0.2.45-signed.fpk").exists())
         self.assertEqual(self.canonical.read_bytes(), b"previous unsigned package")
 
 
@@ -296,6 +296,67 @@ class SignatureVerificationTests(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(build.BuildError, "non-canonical"):
                     build._canonical_member_name(name)
+
+
+class ApplicationIdentityTests(unittest.TestCase):
+    APPNAME = "com.pluto097.strata"
+    PACKAGE_USER = "com_pluto097_strata"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).resolve().parents[2]
+        cls.template = cls.root / "fpk-template"
+
+    def read(self, relative: str) -> str:
+        return (self.template / relative).read_text(encoding="utf-8")
+
+    def test_template_manifest_config_and_entry_share_one_identity(self):
+        manifest = {}
+        for line in self.read("manifest").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                manifest[key.strip()] = value.strip()
+        self.assertEqual(build.APPNAME, self.APPNAME)
+        self.assertEqual(build.GATEWAY_PREFIX, f"/app/{self.APPNAME}")
+        self.assertEqual(manifest["appname"], self.APPNAME)
+        self.assertEqual(manifest["desktop_applaunchname"], f"{self.APPNAME}.main")
+
+        ui = json.loads(self.read("app/ui/config"))
+        entry = ui[".url"][f"{self.APPNAME}.main"]
+        self.assertEqual(entry["gatewayPrefix"], f"/app/{self.APPNAME}")
+        self.assertEqual(entry["url"], f"/app/{self.APPNAME}")
+
+        privilege = json.loads(self.read("config/privilege"))
+        self.assertEqual(privilege["username"], self.PACKAGE_USER)
+        self.assertEqual(privilege["groupname"], self.PACKAGE_USER)
+        self.assertNotIn(".", privilege["username"])
+        resource = json.loads(self.read("config/resource"))
+        self.assertEqual(resource["data-share"]["shares"][0]["name"],
+                         f"{self.APPNAME}/data")
+
+    def test_runtime_scripts_use_registered_package_name(self):
+        main = self.read("cmd/main")
+        self.assertIn(f'APP_NAME="{self.APPNAME}"', main)
+        self.assertIn(f'STRATA_DIR="${{TRIM_APPDEST}}/{self.APPNAME}"', main)
+        self.assertIn(f'GATEWAY_PREFIX="/app/{self.APPNAME}"', main)
+
+        for script in ("cmd/install_callback", "cmd/upgrade_callback"):
+            text = self.read(script)
+            self.assertIn(f"stop {self.APPNAME}", text)
+            self.assertIn(f"start {self.APPNAME}", text)
+            self.assertIn(f"restart {self.APPNAME}", text)
+            self.assertIn(f"${{TRIM_APPDEST}}/{self.APPNAME}/PAYLOAD-VERSION", text)
+            self.assertNotIn("stop fn-strata", text)
+            self.assertNotIn("/fn-strata/PAYLOAD-VERSION", text)
+
+        gateway = self.read("app/shim/gateway.mjs")
+        self.assertIn(f"'/app/{self.APPNAME}'", gateway)
+        self.assertIn(f"stop {self.APPNAME}", gateway)
+        self.assertIn(f"start {self.APPNAME}", gateway)
+        self.assertNotIn("/app/fn-strata", gateway)
+        self.assertNotIn("stop fn-strata", gateway)
+        self.assertIn("appName: 'com.pluto097.strata'", self.read("app/shim/pick.js"))
+        self.assertIn("appName: 'com.pluto097.strata'", self.read("app/shim/widget.js"))
 
 
 if __name__ == "__main__":

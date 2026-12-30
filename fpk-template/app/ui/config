@@ -1,13 +1,13 @@
 {
   ".url": {
-    "fn-strata.main": {
+    "com.pluto097.strata.main": {
       "title": "Strata",
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "protocol": "",
-      "gatewayPrefix": "/app/fn-strata",
+      "gatewayPrefix": "/app/com.pluto097.strata",
       "gatewaySocket": "app.sock",
-      "url": "/app/fn-strata",
+      "url": "/app/com.pluto097.strata",
       "allUsers": true
     }
   }

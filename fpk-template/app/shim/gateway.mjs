@@ -2,14 +2,14 @@
 /**
  * Strata for fnOS — 统一网关适配器（gateway shim）
  *
- * fnOS 统一网关把 /app/fn-strata/* 的请求转发到本应用的 Unix Socket
+ * fnOS 统一网关把 /app/com.pluto097.strata/* 的请求转发到本应用的 Unix Socket
  * （${TRIM_APPDEST}/app.sock），但 Strata 官方 UI 以根路径设计
  * （/assets/*、/api/*、/icons/*）。本适配器做三件事，使官方 UI
  * 零源码修改地运行在网关前缀之下：
  *
- *   1. 剥掉 /app/fn-strata 前缀，把请求反代到 App Host（127.0.0.1:8791）；
+ *   1. 剥掉 /app/com.pluto097.strata 前缀，把请求反代到 App Host（127.0.0.1:8791）；
  *   2. 对 text/html 响应注入两行运行时配置：
- *        window.__STRATA_HOST__ = '/app/fn-strata'
+ *        window.__STRATA_HOST__ = '/app/com.pluto097.strata'
  *      （官方 UI 的 src/lib/client.ts 原生支持该基址变量），以及一个
  *      fetch/EventSource/URL 前缀补丁，覆盖散落的根绝对路径调用；
  *   3. 其余响应（JS/CSS/图片/SSE/上传）原样流式直通，不缓冲。
@@ -24,7 +24,7 @@
  *   --socket / GATEWAY_SOCKET   Unix socket 路径（默认 ${TRIM_APPDEST}/app.sock）
  *   --tcp    PORT               改为 TCP 监听（仅本地测试用）
  *   --target HOST:PORT / STRATA_PORT  上游 App Host（默认 127.0.0.1:${STRATA_PORT:-8791}）
- *   --prefix / GATEWAY_PREFIX   网关前缀（默认 /app/fn-strata，与 app/ui/config 一致）
+ *   --prefix / GATEWAY_PREFIX   网关前缀（默认 /app/com.pluto097.strata，与 app/ui/config 一致）
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -55,7 +55,7 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 
-const PREFIX = String(args.prefix || process.env.GATEWAY_PREFIX || '/app/fn-strata')
+const PREFIX = String(args.prefix || process.env.GATEWAY_PREFIX || '/app/com.pluto097.strata')
   .replace(/\/+$/, '');
 if (!/^\/[A-Za-z0-9_\-/.]*$/.test(PREFIX) || PREFIX.includes('//')) {
   console.error(`[strata-gateway] invalid prefix: ${PREFIX}`);
@@ -96,7 +96,7 @@ const ADAPTER =
   `var of=window.fetch;if(of){window.fetch=function(i,init){` +
   `if(typeof i==="string")i=fixUrl(i);` +
   `else if(typeof URL==="function"&&i instanceof URL)i=fixUrl(i.href);` +
-  // 官方 UI 的 needsToken() 只认根路径 /api/，网关前缀下（/app/fn-strata/api/）永不
+  // 官方 UI 的 needsToken() 只认根路径 /api/，网关前缀下（/app/com.pluto097.strata/api/）永不
   // 匹配、不会加 x-strata-token，导致一切变更请求 403 bad-token。这里按前缀补上。
   `var m=String((init&&init.method)||(i&&typeof i.method==="string"?i.method:"GET")).toUpperCase();` +
   `if(m!=="GET"&&m!=="HEAD"&&m!=="OPTIONS"){` +
@@ -139,7 +139,7 @@ function decompress(buf, encoding) {
 }
 
 // --------------------------------------------------------------------------
-// fnOS 面板：/app/fn-strata/__fnos/* —— 应用内更新 + 存储迁移
+// fnOS 面板：/app/com.pluto097.strata/__fnos/* —— 应用内更新 + 存储迁移
 // --------------------------------------------------------------------------
 // 路由（除 widget.js/sdk.js 外全部 JSON）：
 //   GET  /__fnos/update            检查新 fpk（本仓库 Release feed，6 小时缓存）
@@ -167,9 +167,9 @@ const WIDGET_FILE = path.join(SHIM_DIR, 'widget.js');
 const PICK_FILE = path.join(SHIM_DIR, 'pick.js');
 const SDK_FILE = path.join(SHIM_DIR, 'vendor', 'trim-sdk.js');
 
-const PKGTMP = process.env.TRIM_PKGTMP || path.join(os.tmpdir(), 'fn-strata-fnos');
+const PKGTMP = process.env.TRIM_PKGTMP || path.join(os.tmpdir(), 'com-pluto097-strata-fnos');
 const PKGVAR = process.env.TRIM_PKGVAR || PKGTMP;
-const PKGETC = process.env.TRIM_PKGETC || path.join(os.tmpdir(), 'fn-strata-fnos-etc');
+const PKGETC = process.env.TRIM_PKGETC || path.join(os.tmpdir(), 'com-pluto097-strata-fnos-etc');
 const UPDATE_CACHE_FILE = path.join(PKGTMP, 'update-cache.json');
 const UPDATE_STATE_FILE = path.join(PKGTMP, 'update-state.json');
 const MIGRATE_STATE_FILE = path.join(PKGTMP, 'migrate-state.json');
@@ -446,7 +446,7 @@ async function startDownload(info) {
   }
   // feed 的 filename 只当文件名用（basename），防路径穿越
   const finalPath = path.join(downloadDir,
-    path.basename(filename || `fn-strata-${version || 'update'}.fpk`));
+    path.basename(filename || `com.pluto097.strata-${version || 'update'}.fpk`));
   const state = {
     status: 'downloading', url, filename: path.basename(finalPath),
     dir: downloadDir, path: finalPath, sha256: sha256 || null, sha256ok: null,
@@ -795,8 +795,8 @@ async function handleFnos(req, res, sub, params) {
             fs.mkdirSync(PKGVAR, { recursive: true });
             const fd = fs.openSync(UPDATE_LOG, 'a');
             const child = spawn('sh', ['-c',
-              `sleep 1; sudo -n ${conf.APPCENTER_CLI} stop fn-strata; sleep 3; ` +
-              `sudo -n ${conf.APPCENTER_CLI} start fn-strata`],
+              `sleep 1; sudo -n ${conf.APPCENTER_CLI} stop com.pluto097.strata; sleep 3; ` +
+              `sudo -n ${conf.APPCENTER_CLI} start com.pluto097.strata`],
               { detached: true, stdio: ['ignore', fd, fd] });
             child.on('error', () => {});
             child.unref();
@@ -947,8 +947,8 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
-    // fnOS 桌面入口 url 不带尾斜杠（/app/fn-strata）。UI 以 --base=./ 构建，
-    // 相对资源（./assets/*）在 /app/fn-strata（无斜杠）下会以 /app/ 为基准解析
+    // fnOS 桌面入口 url 不带尾斜杠（/app/com.pluto097.strata）。UI 以 --base=./ 构建，
+    // 相对资源（./assets/*）在 /app/com.pluto097.strata（无斜杠）下会以 /app/ 为基准解析
     // → 前缀外 404 → 黑屏。精确匹配前缀时 302 到带斜杠的目录形式。
     if (pathname === PREFIX) {
       res.writeHead(302, { location: PREFIX + '/' + search });

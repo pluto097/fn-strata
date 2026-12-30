@@ -38,8 +38,8 @@ python tools/fpk-build/build.py --stub-payload
 python tools/fpk-build/verify_release.py --selftest
 ```
 
-产物：`build/fn-strata-<版本>.fpk`（同版本重建才带 `-<rev>`）；溯源清单：`build/MANIFEST.txt` 与
-包内 `app/fn-strata/PAYLOAD-VERSION`。
+产物：`build/com.pluto097.strata-<版本>.fpk`（同版本重建才带 `-<rev>`）；溯源清单：`build/MANIFEST.txt` 与
+包内 `app/com.pluto097.strata/PAYLOAD-VERSION`。
 
 ## 阶段
 
@@ -78,7 +78,7 @@ cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做�
 会使签名失效。因此签名模式先在 Linux 暂存目录设好权限（生命周期脚本、Node、
 Control 可执行文件为 0755），再由 fnpack 写入 `META-INF` 并签名；之后只读取检查
 manifest、文件 SHA-256 和权限，不写回包。产物为
-`build/fn-strata-<版本>-signed.fpk`，不覆盖已有的未签名产物。Windows 版 fnpack
+`build/com.pluto097.strata-<版本>-signed.fpk`，不覆盖已有的未签名产物。Windows 版 fnpack
 无法保留 POSIX 权限，所以 Windows 上会在下载前拒绝签名参数，未签名路径不变。
 `--sign` 使用 fnpack 自己保存的导入材料；显式 `--cert/--key` 只从仓库外路径读取。
 材料不入库、不进 payload、不上传 CI；私钥不会写进产物或日志，公开证书仅由 fnpack
@@ -135,6 +135,13 @@ legacy）。下载目录 `$TRIM_PKGETC/update-download.json` + `POST /__fnos/upd
 gateway 删除 `/api/updates/check` 拦截块（恢复前缀透明转发 host → Control 官方检查）；
 smoke 删除 masked 断言、加 `fnos-legacy-hidden` 不存在断言。我们自己的「更多」菜单
 更新面板与 `__fnos` 路由不变。详见 `docs/fnos-integration.md` §15。
+
+**当前应用标识**：开发者中心包名、`manifest.appname` 与桌面入口为
+`com.pluto097.strata`；载荷目录为 `app/com.pluto097.strata`，网关前缀为
+`/app/com.pluto097.strata`，产物为 `com.pluto097.strata-<版本>[-signed].fpk`。
+Linux 包用户/组使用不含点号的 `com_pluto097_strata`。GitHub 仓库地址、Release
+tag 和更新 feed `fn-strata-update.json` 保持原命名。新应用标识不会自动接管旧
+`fn-strata` 的安装目录或数据目录。
 
 ## 历史说明
 
