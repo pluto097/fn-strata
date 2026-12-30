@@ -119,7 +119,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           mkdir -p build
-          printf '%s\n' "Strata ${{ steps.target.outputs.version }}：聊天文件夹、模型导入、模型目录与技能导入统一支持飞牛 NAS 文件夹选择；新增本地开发者证书签名构建。" > build/changelog.txt
+          printf '%s\n' "Strata ${{ steps.target.outputs.version }}：应用标识迁移为 com.pluto097.strata；旧 fn-strata 应用可与新包并存，旧数据不会自动迁移。" > build/changelog.txt
 
       - name: Build fpk
         if: steps.check.outputs.skip != 'true'
@@ -157,6 +157,7 @@ jobs:
           TITLE="fn-strata ${{ steps.target.outputs.fpk_version }} (Strata ${{ steps.target.outputs.version }})"
           NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
           校验链与构件 SHA-256 见 MANIFEST.txt。
+          重要：从 0.2.46-1 起应用包名由 fn-strata 改为 com.pluto097.strata。fnOS 按 manifest.appname 识别应用，所以新包是独立应用，可与旧 fn-strata 同时安装；它不会覆盖或升级旧应用，也不会自动迁移旧应用的设置、聊天记录或模型。确认新应用正常后如需释放空间，请手动迁移数据并自行卸载旧应用。新统一网关入口为 /app/com.pluto097.strata。
           安装：fnOS 应用中心 → 手动安装 → 选择 com.pluto097.strata-*.fpk（第三方未签名包会有提示，属预期）。
           应用本体更新走 fnOS 应用中心（装新 fpk），或装好后在应用侧栏「更多」菜单 →「检查应用更新…」里
           检查更新、下载安装包（首次下载提示选保存目录，之后沿用，可在「存储位置」里改），
