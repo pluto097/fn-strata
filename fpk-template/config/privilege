@@ -2,7 +2,7 @@
   "defaults": {
     "run-as": "package"
   },
-  "username": "com_pluto097_strata",
-  "groupname": "com_pluto097_strata",
+  "username": "fn-strata",
+  "groupname": "fn-strata",
   "join-groups": ["video", "render"]
 }

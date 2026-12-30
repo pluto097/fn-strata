@@ -3,20 +3,14 @@
 本文记录 Strata for fnOS 的集成决策、设备端布局、权限处理与真机验收清单。
 规范依据：飞牛开发者文档 <https://developer.fnnas.com/llms-full.txt>（2026-12 快照）。
 
-> **当前应用标识（2026-12-30）**：注册包名与 `manifest.appname` 为
-> `com.pluto097.strata`，网关前缀为 `/app/com.pluto097.strata`，载荷目录为
-> `app/com.pluto097.strata`。Linux 包用户/组为 `com_pluto097_strata`（用户名不
-> 直接使用反向域名中的点号）。下文 §9 等历史验收记录保留当时的 `fn-strata`
-> 标识，GitHub 仓库与 Release/feed 命名不变。
-
 ## 1. 总体方案
 
 | 决策 | 选择 | 原因 |
 | --- | --- | --- |
 | 运行形态 | 原生 fpk（非 Docker） | 用户要求；原生生命周期可控、无容器层 |
 | UI | Strata App Host 无头模式（`node server/index.mjs --dist dist`） | 官方支持的无壳运行方式；官方 UI 源码原样 |
-| 访问方式 | **统一网关为主**（`/app/com.pluto097.strata`，复用 NAS 登录态）+ **保留 8791 端口**（`service_port=8791`，`checkport=true`） | 网关复用系统域名与登录态；端口保留供 `/v1`（编码工具无法携带 NAS 登录态过网关）与网关异常时的备用 UI 访问 |
-| 运行用户 | 专用包用户 `com_pluto097_strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
+| 访问方式 | **统一网关为主**（`/app/fn-strata`，复用 NAS 登录态）+ **保留 8791 端口**（`service_port=8791`，`checkport=true`） | 网关复用系统域名与登录态；端口保留供 `/v1`（编码工具无法携带 NAS 登录态过网关）与网关异常时的备用 UI 访问 |
+| 运行用户 | 专用包用户 `fn-strata`（`run-as: package`） | fnOS FAQ 明确禁止 root 常驻；GPU 用附加组 |
 | GPU 授权 | `join-groups: ["video", "render"]` | fnOS FAQ 推荐方式（设备文件权限 + 附加组） |
 | 引擎/模型 | 不随 fpk 分发，首启在官方 UI 内下载 | fpk 体积、多显卡适配、官方更新链（feed 签名校验） |
 | 构件来源 | 源码模式：官方源码（git tag 钉定，host server 原样）+ UI 源码重建（`vite build --base=./` + 构建期 fnOS 补丁，官方 git 仓库零改动）+ nodejs.org 官方 Node（校验和取自 Strata 官方 `fetch-node.sh`）+ 官方 Control tar.gz（SHA-256） | 全管线 Windows 可跑；每个构件可独立校验；harness 不含（agent 功能按官方设计降级） |
@@ -24,12 +18,12 @@
 
 ## 2. 安装后的目录布局
 
-fnOS 框架目录（`/var/apps/com.pluto097.strata/`）与数据卷映射：
+fnOS 框架目录（`/var/apps/fn-strata/`）与数据卷映射：
 
 | 路径 | 环境变量 | 内容 |
 | --- | --- | --- |
 | 框架目录 | — | `manifest`、`cmd/`、`config/`（privilege/resource）、`ICON*.PNG`、`wizard/` |
-| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`com.pluto097.strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
+| `target` → @appcenter 卷 | `TRIM_APPDEST` | **`app.tgz` 内容直接解包在此根**：`fn-strata/{host,node,control}`、`shim/gateway.mjs`、`app.sock`（运行时）、`config/strata.env.example`、`ui/` |
 | `etc` → @appconf 卷 | `TRIM_PKGETC` | `strata.env`（用户可改）、`install-meta.conf`、`update.conf`（appcenter-cli 路径与 sudoers 探测结果，install/upgrade 回调写；网关读取） |
 | `var` → @appdata 卷 | `TRIM_PKGVAR` | `host.log`、`host.pid`、`shim.pid`、`state/`（XDG_STATE_HOME） |
 | `home` → @apphome 卷 | `TRIM_PKGHOME` | 进程的 `HOME`：`.strata` 等（聊天记录、设置） |
@@ -37,7 +31,7 @@ fnOS 框架目录（`/var/apps/com.pluto097.strata/`）与数据卷映射：
 | 数据共享卷 | `TRIM_DATA_SHARE_PATHS` | `strata-data/`（XDG_DATA_HOME → 引擎组件）、`workspace/`（STRATA_WORKSPACE）、`models/`（默认模型目录，STRATA_MODELS_DIR）；存储根可被 `STRATA_STORAGE_DIR` 覆盖（应用内面板写入，v6） |
 
 > ⚠️ 注意：fpk 里 `app/` 目录的内容（`app.tgz`）安装后解到 **target 根**，不是
-> `target/app/`。`cmd/main` 等脚本中的载荷路径均为 `${TRIM_APPDEST}/com.pluto097.strata/...`。
+> `target/app/`。`cmd/main` 等脚本中的载荷路径均为 `${TRIM_APPDEST}/fn-strata/...`。
 
 ## 3. GPU 权限（风险 R1）
 

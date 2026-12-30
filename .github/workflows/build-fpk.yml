@@ -8,7 +8,7 @@ name: Auto build fpk (Strata latest)
 #     若本仓库还没有该版本的 GitHub Release（tag: fn-strata-<version>-<rev>）→ 自动构建并发布。
 #   - workflow_dispatch：手动构建。可指定 Strata 版本 / fpk 修订号 / 强制重建。
 #
-# 发布物：本仓库 GitHub Release（tag fn-strata-<strata版本>-<rev>），附 com.pluto097.strata-*.fpk 与 MANIFEST.txt
+# 发布物：本仓库 GitHub Release（tag fn-strata-<strata版本>-<rev>），附 fn-strata-*.fpk 与 MANIFEST.txt
 # （溯源：feed/control/node 的 SHA-256、源码 commit 等）；同时上传 Actions artifact。
 # 另附 fn-strata-update.json（应用内更新 feed：版本/下载地址/sha256/更新说明），
 # 网关 __fnos/update 路由默认读 latest/download/fn-strata-update.json（应用内
@@ -152,12 +152,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FPK=$(ls build/com.pluto097.strata-*.fpk | head -n1)
+          FPK=$(ls build/fn-strata-*.fpk | head -n1)
           TAG="${{ steps.target.outputs.tag }}"
           TITLE="fn-strata ${{ steps.target.outputs.fpk_version }} (Strata ${{ steps.target.outputs.version }})"
           NOTES="由 Strata v${{ steps.target.outputs.version }} 官方源码 + 官方 Node/Control 构件自动打包（源码模式）。
           校验链与构件 SHA-256 见 MANIFEST.txt。
-          安装：fnOS 应用中心 → 手动安装 → 选择 com.pluto097.strata-*.fpk（第三方未签名包会有提示，属预期）。
+          安装：fnOS 应用中心 → 手动安装 → 选择 fn-strata-*.fpk（第三方未签名包会有提示，属预期）。
           应用本体更新走 fnOS 应用中心（装新 fpk），或装好后在应用侧栏「更多」菜单 →「检查应用更新…」里
           检查更新、下载安装包（首次下载提示选保存目录，之后沿用，可在「存储位置」里改），
           再到 fnOS 应用中心 → 手动安装 选择该文件；同一菜单的「存储位置…」还可自选存储目录并迁移数据。
@@ -176,7 +176,7 @@ jobs:
           V: ${{ steps.target.outputs.version }}
           TAG: ${{ steps.target.outputs.tag }}
         run: |
-          FPK=$(ls build/com.pluto097.strata-*.fpk | head -n1)
+          FPK=$(ls build/fn-strata-*.fpk | head -n1)
           FNAME=$(basename "$FPK")
           SHA=$(sha256sum "$FPK" | awk '{print $1}')
           export FNAME SHA
