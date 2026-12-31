@@ -252,6 +252,34 @@ export function state() {
                             and "window.open(`${prefix}/?monitorWindow=1`" in new
                             for rel, new in changes))
 
+    def test_engine_flags_patch_wraps_long_text_inside_the_sheet(self):
+        patch = next(p for p in ui_patches.TEXT_PATCHES
+                     if p[0] == "engine flags: wrap long text inside the settings sheet")
+        _label, rel, anchor, replacement = patch
+        self.assertEqual(rel, "styles/native-engine-editor.css")
+        self.assertEqual(replacement, anchor + ui_patches._ENGINE_FLAGS_WRAP_CSS)
+
+        css = ui_patches._ENGINE_FLAGS_WRAP_CSS
+        for rule in (
+            ".native-engine-editor .native-flags-pane {\n"
+            "  grid-template-columns: minmax(0, 1fr);\n"
+            "}",
+            ".native-engine-editor .native-setting-row > span {\n"
+            "  overflow-wrap: anywhere;\n"
+            "}",
+            ".native-engine-editor .native-setting-row strong,\n"
+            ".native-engine-editor .native-flag-code {",
+            ".native-engine-editor .native-arg-row {\n"
+            "  flex-wrap: wrap;",
+            ".native-engine-editor .native-arg-val {\n"
+            "  flex: 1 1 14ch;\n"
+            "  min-width: 0;\n"
+            "  max-width: 100%;\n"
+            "  overflow: visible;",
+        ):
+            self.assertIn(rule, css)
+        self.assertNotIn("overflow-x: hidden", css)
+
     def test_previous_added_files_are_removed_before_reapplying(self):
         added = self.root / "src" / "lib" / "fnos-uuid.ts"
         added.parent.mkdir(parents=True)

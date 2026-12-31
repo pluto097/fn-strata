@@ -74,6 +74,90 @@ _FNOS_ATTACH_FOLDER = """\
 """
 
 
+# The engine-flags page is a grid of long, often unbroken flag names and notes.
+# Keep those strings inside the narrow model-settings sheet instead of letting
+# their intrinsic width widen the dialog and expose a horizontal scrollbar.
+_ENGINE_FLAGS_WRAP_ANCHOR = """\
+.native-mcp-disclosure__body > p {
+  margin: 0;
+  font-size: var(--st-fs-xs);
+  line-height: 1.5;
+}
+"""
+
+_ENGINE_FLAGS_WRAP_CSS = """\
+
+/* fnOS: keep long engine flag and argument text inside the settings sheet. */
+.native-engine-editor .native-engine-fields,
+.native-engine-editor .native-flags-pane,
+.native-engine-editor .native-flags-pane > .native-settings-group,
+.native-engine-editor .native-setting-row,
+.native-engine-editor .native-setting-row > span,
+.native-engine-editor .native-flag-row__head,
+.native-engine-editor .native-flag-control,
+.native-engine-editor .native-add-row,
+.native-engine-editor .native-add-row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.native-engine-editor .native-flags-pane {
+  grid-template-columns: minmax(0, 1fr);
+}
+.native-engine-editor .native-flags-pane :is(h3, p) {
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-setting-row > span {
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-setting-row strong,
+.native-engine-editor .native-flag-code {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-flag-row__head {
+  align-items: flex-start;
+}
+.native-engine-editor .native-flag-row__head > strong {
+  flex: 0 1 auto;
+}
+.native-engine-editor .native-flag-badge {
+  flex: 0 0 auto;
+}
+.native-engine-editor .native-flag-code {
+  display: block;
+  width: fit-content;
+  white-space: normal;
+}
+.native-engine-editor .native-flag-control > .st-btn {
+  flex: none;
+}
+.native-engine-editor .native-arg-row {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.native-engine-editor .native-arg-flag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-arg-val {
+  flex: 1 1 14ch;
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-arg-remove {
+  flex: none;
+}
+"""
+
+
 # (label, path under src/, exact upstream text, replacement)
 TEXT_PATCHES: list[tuple[str, str, str, str]] = [
     (
@@ -288,6 +372,12 @@ export function pageIsOnThisComputer(hostname: string): boolean {
                   .catch(() => { window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); });
               }}
 """,
+    ),
+    (
+        "engine flags: wrap long text inside the settings sheet",
+        "styles/native-engine-editor.css",
+        _ENGINE_FLAGS_WRAP_ANCHOR,
+        _ENGINE_FLAGS_WRAP_ANCHOR + _ENGINE_FLAGS_WRAP_CSS,
     ),
 ]
 
