@@ -252,6 +252,43 @@ export function pageIsOnThisComputer(hostname: string): boolean {
         "onClick={() => { setMenu(false); folder.current?.click(); }}",
         "onClick={() => { setMenu(false); if (hasFnosPicker()) void fnosAttachFolder(); else folder.current?.click(); }}",
     ),
+    (
+        "HTTP compatibility: import the UUID fallback before app startup",
+        "main.tsx",
+        "import { installHostToken } from './lib/host-token';\n",
+        "import { installHostToken } from './lib/host-token';\nimport { installFnOsUuidFallback } from './lib/fnos-uuid';\n",
+    ),
+    (
+        "HTTP compatibility: install the UUID fallback before requests",
+        "main.tsx",
+        "installHostToken();   // #7130: before any request, the page's changes carry the host's launch secret\n",
+        "installFnOsUuidFallback();   // fnOS: the LAN page is HTTP, where crypto.randomUUID is not exposed\ninstallHostToken();   // #7130: before any request, the page's changes carry the host's launch secret\n",
+    ),
+    (
+        "monitor: open the pop-out inside the fnOS gateway",
+        "screens/Monitor.tsx",
+        """\
+              onClick={() => {
+                void api.post<{ opened?: boolean }>('/api/shell/monitor-window', {})
+                  .then((r) => { if (!r?.opened) window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); })
+                  .catch(() => { window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); });
+              }}
+""",
+        """\
+              onClick={() => {
+                // fnOS has no desktop shell and the gateway adds an app prefix.
+                // Open synchronously so browsers keep the click's popup permission.
+                const prefix = (window as unknown as { __FNOS_PREFIX__?: string }).__FNOS_PREFIX__;
+                if (prefix) {
+                  window.open(`${prefix}/?monitorWindow=1`, 'strata-monitor', 'width=560,height=680');
+                  return;
+                }
+                void api.post<{ opened?: boolean }>('/api/shell/monitor-window', {})
+                  .then((r) => { if (!r?.opened) window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); })
+                  .catch(() => { window.open('/?monitorWindow=1', 'strata-monitor', 'width=560,height=680'); });
+              }}
+""",
+    ),
 ]
 
 
@@ -260,6 +297,47 @@ _LOCALE_STRINGS = [
     ("Choose a folder on the NAS", "选择 NAS 上的文件夹"),
     ("No text files found in that folder.", "该文件夹里没有找到文本文件。"),
 ]
+
+
+_FNOS_UUID_MODULE = """\
+/**
+ * fnOS compatibility: browsers only expose crypto.randomUUID() in a secure
+ * context. The NAS UI is served over plain HTTP on the LAN, where
+ * crypto.getRandomValues() is still available.
+ *
+ * Install an RFC 4122 version 4 UUID fallback before the app starts. Native
+ * implementations are never replaced, and browsers without getRandomValues
+ * keep their existing behavior.
+ */
+type RandomUuid = () => `${string}-${string}-${string}-${string}-${string}`;
+
+export function installFnOsUuidFallback(): void {
+  const c = globalThis.crypto as (Crypto & { randomUUID?: RandomUuid }) | undefined;
+  if (!c || typeof c.randomUUID === 'function' || typeof c.getRandomValues !== 'function') return;
+
+  const randomUUID: RandomUuid = () => {
+    const bytes = new Uint8Array(16);
+    c.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` as ReturnType<RandomUuid>;
+  };
+
+  Object.defineProperty(c, 'randomUUID', {
+    value: randomUUID,
+    configurable: true,
+    writable: true,
+  });
+}
+"""
+
+
+# Files added to the upstream checkout. They must not already exist, so an
+# upstream change cannot be silently overwritten by this compatibility code.
+ADDED_FILES: dict[str, str] = {
+    "lib/fnos-uuid.ts": _FNOS_UUID_MODULE,
+}
 
 
 def _ensure_locale_strings(src: Path) -> None:
@@ -309,6 +387,13 @@ def apply_fnos_ui_patches(work: Path) -> int:
             problems.append(f"{label}: anchor appears {count} times in src/{rel}, expected once")
         texts[path] = text
 
+    for rel in ADDED_FILES:
+        path = src / rel
+        if path.exists():
+            problems.append(f"fnOS added file: src/{rel} already exists upstream")
+        elif not path.parent.is_dir():
+            problems.append(f"fnOS added file: parent of src/{rel} is missing")
+
     loc = src / "locales"
     for name in ("ui-en.json", "ui-zh.json"):
         path = loc / name
@@ -334,5 +419,7 @@ def apply_fnos_ui_patches(work: Path) -> int:
         replaced[path] = current.replace(old, new, 1)
     for path, text in replaced.items():
         path.write_bytes(text.encode("utf-8"))
+    for rel, text in ADDED_FILES.items():
+        (src / rel).write_bytes(text.encode("utf-8"))
     _ensure_locale_strings(src)
-    return len(TEXT_PATCHES)
+    return len(TEXT_PATCHES) + len(ADDED_FILES)

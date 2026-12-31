@@ -11,8 +11,8 @@ version = ""
 #   rev_for = "0.2.41", rev = "2"  → 0.2.41-2
 #   上游发新版（如 0.2.42）rev_for 不匹配 → 自动回到纯版本号 0.2.42（无 -1）。
 # 同一 Strata 版本要再打包：把 rev 加 1（或 workflow 手动填 rev / 命令行 --rev N）。
-rev = "2"
-rev_for = "0.2.41"
+rev = "1"
+rev_for = "0.2.47"
 
 [fnpack]
 # Official fnOS packing tool (downloaded automatically if not on PATH).

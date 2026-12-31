@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Strata -> fnOS fpk build pipeline v2 (source mode).
 
-Runs entirely on Windows/Linux/macOS — no Linux-only step any more:
-the App Host (server + UI source), the Node runtime and the Control bundle
-are assembled from official, checksum-verified sources instead of unpacking
-the AppImage.
+The App Host (server + UI source), the Node runtime and the Control bundle
+are assembled from official, checksum-verified sources. The one helper that
+upstream publishes only inside its desktop AppImage (the benchmark card
+renderer) is extracted and tested during assembly, so a real payload build
+runs on Linux x86_64. Template/stub smoke tests still run on any platform.
 
 Stages (default: fetch, verify, build-ui, assemble, pack):
 
   fetch     clone the Strata source at the tag (sparse), download the
-            control tarball, the pinned Node runtime and the feed metadata
+            control tarball, the pinned Node runtime, the official AppImage
+            and the feed metadata
   verify    Ed25519 check of strata-feed.json, SHA-256 of the control
             tarball, SHA-256 of the Node archive against the digest
-            recorded in Strata's own fetch-node.sh
+            recorded in Strata's own fetch-node.sh, AppImage SHA-256 against
+            the release SHA256SUMS.txt
   build-ui  npm ci + fnOS source patches + `vite build --base=./` in app/host
             (official source; the fnOS picker patches are applied at build time)
   assemble  merge fpk-template + payload into build/fpk-root/
@@ -52,6 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as vr  # noqa: E402
 from ui_patches import UIPatchError, apply_fnos_ui_patches  # noqa: E402
+from server_patches import ServerPatchError, apply_fnos_server_patches  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = REPO_ROOT / "fpk-template"
@@ -70,6 +74,8 @@ TRIM_SDK_PACKAGE = "@trimjs/web-app@0.7.0"
 APPNAME = "fn-strata"
 # 官方应用图标（Tauri icons/icon.png）：fnOS 包图标 / 桌面入口图标源。
 OFFICIAL_ICON_NAME = "strata-app-icon.png"
+# 官方 AppImage 随桌面版携带的离线基准测试卡片渲染器。
+CARDS_BINARY = "strata-cards"
 
 
 class BuildError(RuntimeError):
@@ -251,23 +257,24 @@ def _git(args: list[str], cwd: Path | None = None) -> str:
 
 
 def fetch_source(version: str, force: bool) -> Path:
-    """Sparse-clone the Strata source at tag v<version> (app/host + scripts)."""
+    """Sparse-clone the Strata source at tag v<version> (host, cards, scripts)."""
     src = CACHE_DIR / "src"
     tag = f"v{version}"
     marker = src / ".fn-strata-tag"
     if (not force and marker.exists()
             and marker.read_text(encoding="utf-8").strip() == tag
-            and (src / "app" / "host" / "package.json").exists()):
+            and (src / "app" / "host" / "package.json").exists()
+            and (src / "app" / "cards" / "licenses").is_dir()):
         log(f"source cached: {tag}")
         return src
     if src.exists():
         shutil.rmtree(src, ignore_errors=True)
     if not shutil.which("git"):
         raise BuildError("git is required to fetch the Strata source")
-    log(f"cloning Strata source ({tag}, sparse: app/host + scripts)")
+    log(f"cloning Strata source ({tag}, sparse: app/host + app/cards + scripts)")
     _git(["clone", "--quiet", "--depth", "1", "--branch", tag,
           "--filter=blob:none", "--sparse", STRATA_REPO, str(src)])
-    _git(["sparse-checkout", "set", "app/host", "app/desktop/scripts"], cwd=src)
+    _git(["sparse-checkout", "set", "app/host", "app/cards", "app/desktop/scripts"], cwd=src)
     marker.write_text(tag, encoding="utf-8")
     return src
 
@@ -364,6 +371,16 @@ def stage_fetch(ctx: dict) -> None:
         log(f"cached: {icon_path.relative_to(REPO_ROOT)}")
     ctx["icon_path"] = icon_path
 
+    # 6) 官方 AppImage：只从中取基准测试卡片渲染器；完整应用不会进入 fnOS 包。
+    appimage_name = f"Strata-{version}-linux-x86_64.AppImage"
+    appimage_path = CACHE_DIR / appimage_name
+    if not appimage_path.exists() or ctx["force_download"]:
+        log(f"download {appimage_name} (official benchmark card renderer source)")
+        http_get(release_url(version, appimage_name), appimage_path)
+    else:
+        log(f"cached: {appimage_path.relative_to(REPO_ROOT)}")
+    ctx["appimage_path"] = appimage_path
+
 
 # --------------------------------------------------------------------------
 # Stage: verify
@@ -412,6 +429,18 @@ def stage_verify(ctx: dict) -> None:
     if not Path(icon).exists():
         raise BuildError("official app icon missing (run fetch)")
     log(f"official app icon: sha256={vr.sha256_file(Path(icon))[:16]}…")
+
+    appimage = ctx.get("appimage_path") or (CACHE_DIR / f"Strata-{ctx['version']}-linux-x86_64.AppImage")
+    if not Path(appimage).exists():
+        raise BuildError("official AppImage missing (run fetch)")
+    sums = vr.parse_sha256sums(sums_path.read_text(encoding="utf-8", errors="replace"))
+    expected = sums.get(Path(appimage).name)
+    if not expected:
+        raise BuildError(f"{Path(appimage).name} is not listed in SHA256SUMS.txt")
+    log(f"benchmark card renderer source: verifying {Path(appimage).name}")
+    if not vr.verify_sha256(Path(appimage), expected):
+        raise BuildError(f"AppImage SHA-256 mismatch (expected {expected})")
+    log("  OK (SHA256SUMS.txt)")
 
 
 # --------------------------------------------------------------------------
@@ -492,8 +521,8 @@ def _install_official_icons(meta: Path) -> None:
 # fnOS UI patches (build-time; the official source in git stays pristine)
 # --------------------------------------------------------------------------
 
-def _patch_ui_for_fnos(work: Path) -> None:
-    """Apply the fnOS UI bridge to a pristine checkout of the pinned source."""
+def _patch_source_for_fnos(work: Path) -> None:
+    """Apply the fnOS UI and host-server patches to a pristine checkout."""
     root = work.parents[1]
     if not (root / ".git").exists():
         raise BuildError("fnOS UI patches require the pinned Strata git checkout")
@@ -503,11 +532,12 @@ def _patch_ui_for_fnos(work: Path) -> None:
     marker = work / "src" / ".fnos-ui-patch"
     marker.unlink(missing_ok=True)
     try:
-        applied = apply_fnos_ui_patches(work)
-    except UIPatchError as exc:
+        ui_applied = apply_fnos_ui_patches(work)
+        server_applied = apply_fnos_server_patches(work)
+    except (UIPatchError, ServerPatchError) as exc:
         raise BuildError(str(exc)) from exc
-    _write_lf(marker, f"{applied} patches applied this run\n")
-    log(f"fnOS UI patches: {applied} applied to app/host/src")
+    _write_lf(marker, f"{ui_applied} UI + {server_applied} server patches applied this run\n")
+    log(f"fnOS source patches: {ui_applied} UI + {server_applied} server applied to app/host")
 
 
 def stage_build_ui(ctx: dict) -> None:
@@ -545,7 +575,7 @@ def stage_build_ui(ctx: dict) -> None:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(lock_sha, encoding="utf-8")
 
-    _patch_ui_for_fnos(work)
+    _patch_source_for_fnos(work)
     log("typechecking fnOS-patched UI (tsc --noEmit)")
     proc = subprocess.run([npm, "run", "typecheck"], cwd=work,
                           capture_output=True, text=True, errors="replace",
@@ -625,6 +655,67 @@ def _extract_control(tar_path: Path, dest: Path) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _verify_cards_binary(binary: Path, sample: Path) -> None:
+    """Run the official renderer on upstream's sample and check the PNG."""
+    with tempfile.TemporaryDirectory(prefix="cards-test-", dir=BUILD_DIR) as td:
+        out = Path(td)
+        try:
+            proc = subprocess.run(
+                [str(binary), "render", "--result", str(sample), "--out", str(out), "--style", "standard"],
+                capture_output=True, text=True, errors="replace", timeout=90, cwd=td)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BuildError(f"benchmark card renderer could not run: {exc}") from exc
+        if proc.returncode != 0:
+            raise BuildError(f"benchmark card renderer self-test failed: "
+                             f"{(proc.stderr or proc.stdout).strip()[-1000:]}")
+        try:
+            files = json.loads(proc.stdout.strip().splitlines()[-1]).get("files", [])
+        except (ValueError, AttributeError, IndexError) as exc:
+            raise BuildError("benchmark card renderer self-test returned invalid JSON") from exc
+        pngs = [out / Path(str(name)).name for name in files if str(name).lower().endswith(".png")]
+        if not pngs:
+            raise BuildError("benchmark card renderer self-test produced no PNG")
+        for png in pngs:
+            data = png.read_bytes() if png.is_file() else b""
+            if (len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n"
+                    or int.from_bytes(data[16:20], "big") != 2400
+                    or int.from_bytes(data[20:24], "big") != 1260):
+                raise BuildError(f"benchmark card renderer self-test produced an invalid PNG: {png.name}")
+
+
+def _extract_cards_binary(appimage: Path, dest: Path, sample: Path) -> None:
+    """Take only the official `strata-cards` helper out of the release AppImage."""
+    if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        raise BuildError("building the benchmark card payload requires Linux x86_64 "
+                         "(the official AppImage helper is extracted and run here)")
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cards-extract-", dir=BUILD_DIR) as td:
+        work = Path(td)
+        staged = work / appimage.name
+        shutil.copy2(appimage, staged)
+        staged.chmod(staged.stat().st_mode | 0o111)
+        try:
+            proc = subprocess.run([str(staged), "--appimage-extract"], cwd=work,
+                                  capture_output=True, text=True, errors="replace", timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BuildError(f"could not extract the official AppImage: {exc}") from exc
+        if proc.returncode != 0:
+            raise BuildError("could not extract the official AppImage: "
+                             f"{(proc.stderr or proc.stdout).strip()[-1000:]}")
+        found = [p for p in work.rglob(CARDS_BINARY) if p.is_file() and not p.is_symlink()]
+        if len(found) != 1:
+            raise BuildError(f"official AppImage must contain one {CARDS_BINARY} helper, found {len(found)}")
+        helper = found[0]
+        if helper.read_bytes()[:4] != b"\x7fELF":
+            raise BuildError(f"official {CARDS_BINARY} is not a Linux ELF executable")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(helper, dest)
+        dest.chmod(0o755)
+    _verify_cards_binary(dest, sample)
+    log(f"benchmark card renderer: {CARDS_BINARY} (official AppImage) -> "
+        f"{dest.relative_to(REPO_ROOT)}")
+
+
 def _stub_payload() -> None:
     """Minimal fake payload for template/pack smoke tests (no UI build)."""
     host = PAYLOAD_DIR / "host"
@@ -692,7 +783,7 @@ def stage_assemble(ctx: dict) -> None:
         # 下面这段从 source_dir/dist_dir 组装的，不能再要求它预先存在。
         PAYLOAD_DIR.mkdir(parents=True, exist_ok=True)
         host_src = ctx["source_dir"] / "app" / "host"
-        for part in ("host", "node", "control"):
+        for part in ("host", "node", "control", "cards"):
             target = PAYLOAD_DIR / part
             if target.exists():
                 shutil.rmtree(target)
@@ -709,6 +800,18 @@ def stage_assemble(ctx: dict) -> None:
         # control: official tarball
         _extract_control(ctx["control_path"], PAYLOAD_DIR / "control")
         log(f"payload: control {ctx['control_version']}")
+        # 基准测试分享卡片需要上游桌面版随附的离线渲染器。只取这个独立程序，
+        # 其余桌面壳和 AppImage 运行时都不进入 fnOS 包。
+        appimage = ctx.get("appimage_path") or (
+            BUILD_DIR / "cache" / f"Strata-{ctx['version']}-linux-x86_64.AppImage")
+        cards_sample = ctx["source_dir"] / "app" / "cards" / "samples" / "result.json"
+        cards_licenses = ctx["source_dir"] / "app" / "cards" / "licenses"
+        if not cards_sample.is_file() or not cards_licenses.is_dir():
+            raise BuildError("pinned source is missing app/cards sample or license files")
+        cards_dir = PAYLOAD_DIR / "cards"
+        _extract_cards_binary(Path(appimage), cards_dir / CARDS_BINARY, cards_sample)
+        shutil.copytree(cards_licenses, cards_dir / "licenses")
+        log("payload: cards (official renderer + third-party notices)")
         log("payload: harness (not included — agent sessions fall back "
             "to the direct path with a notice, by official design)")
         info = {
@@ -718,6 +821,7 @@ def stage_assemble(ctx: dict) -> None:
             "source_commit": ctx.get("source_commit", "unknown"),
             "node_digest": ctx.get("node_digest", ""),
             "control_sha256": ctx.get("control_sha256", ""),
+            "cards_sha256": vr.sha256_file(cards_dir / CARDS_BINARY),
         }
         (PAYLOAD_DIR / "payload-info.json").write_text(
             json.dumps(info, indent=2), encoding="utf-8")
@@ -737,7 +841,8 @@ def stage_assemble(ctx: dict) -> None:
 
     strata_dir = FPK_ROOT / "app" / APPNAME
     strata_dir.mkdir(parents=True, exist_ok=True)
-    for part in ("host", "node", "control"):
+    parts = ("host", "node", "control") if ctx.get("stub") else ("host", "node", "control", "cards")
+    for part in parts:
         src = PAYLOAD_DIR / part
         if src.exists():
             shutil.copytree(src, strata_dir / part, symlinks=True)
@@ -746,6 +851,8 @@ def stage_assemble(ctx: dict) -> None:
     for required in ("host/server/index.mjs", "host/dist/index.html"):
         if not (strata_dir / required).exists():
             raise BuildError(f"payload incomplete: missing {required}")
+    if not ctx.get("stub") and not (strata_dir / "cards" / CARDS_BINARY).is_file():
+        raise BuildError("payload incomplete: missing cards/strata-cards")
 
     # Version: fnpack requires x.y.z[-r] with integer r.
     strata_version = str(info.get("strata_version") or ctx.get("version") or "0.0.0")
@@ -780,7 +887,10 @@ def stage_assemble(ctx: dict) -> None:
         f"source_commit={info.get('source_commit', 'unknown')}",
         f"control_sha256={info.get('control_sha256', 'unknown')}",
         f"node_sha256={info.get('node_digest', 'unknown')}",
-        f"app_icon_sha256={vr.sha256_file(version_meta_dir(strata_version) / OFFICIAL_ICON_NAME)}",
+        f"cards_sha256={info.get('cards_sha256', 'unknown')}",
+        "app_icon_sha256=" + (
+            "unknown" if ctx.get("stub")
+            else vr.sha256_file(version_meta_dir(strata_version) / OFFICIAL_ICON_NAME)),
         f"fpk_version={fpk_version}",
         f"built_at={time.strftime('%Y-%m-%d %H:%M:%S %z')}",
     ]
@@ -790,7 +900,8 @@ def stage_assemble(ctx: dict) -> None:
     for name, path in (("feed", version_meta_dir(strata_version) / "strata-feed.json"),
                        ("sha256sums", version_meta_dir(strata_version) / "SHA256SUMS.txt"),
                        ("control", ctx.get("control_path")),
-                       ("node", ctx.get("node_path"))):
+                       ("node", ctx.get("node_path")),
+                       ("appimage", ctx.get("appimage_path"))):
         if path and Path(path).exists():
             lines.append(f"{name}\t{Path(path).name}\tsha256={vr.sha256_file(path)}")
     lines += [""] + provenance
@@ -883,7 +994,8 @@ def _prepare_signed_staged_modes(control_src: Path | None) -> None:
             path = Path(dirpath) / name
             rel = path.relative_to(FPK_ROOT).as_posix()
             mode = 0o644
-            if rel.startswith(("cmd/", "wizard/")) or rel == f"app/{APPNAME}/node/node":
+            if (rel.startswith(("cmd/", "wizard/"))
+                    or rel in (f"app/{APPNAME}/node/node", f"app/{APPNAME}/cards/{CARDS_BINARY}")):
                 mode = 0o755
             elif rel.startswith(control_prefix):
                 src_mode = ctrl_modes.get(rel[len(control_prefix):])
@@ -894,9 +1006,10 @@ def _prepare_signed_staged_modes(control_src: Path | None) -> None:
 
 def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
     """fnpack on Windows writes every file as 0666 (no exec bits). Rewrite the
-    fpk's tar entries with correct modes: lifecycle scripts and the node binary
-    become executable; control executables keep the modes from the official
-    tarball; everything else is a plain 0644 file / 0755 directory.
+    fpk's tar entries with correct modes: lifecycle scripts, the node binary and
+    the benchmark card helper become executable; control executables keep the
+    modes from the official tarball; everything else is a plain 0644 file /
+    0755 directory.
 
     实现要点：复用原始 TarInfo 对象、只改 mode（保留 size/type/mtime/uid 等
     全部元数据），并沿用原包的 tar 格式——手工重建 TarInfo 极易丢字段
@@ -909,7 +1022,7 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
     def inner_mode(name: str, member) -> int:
         if member.isdir():
             return 0o755
-        if name == f"{APPNAME}/node/node":
+        if name in (f"{APPNAME}/node/node", f"{APPNAME}/cards/{CARDS_BINARY}"):
             return 0o755
         if name.startswith(f"{APPNAME}/control/"):
             rel = name[len(f"{APPNAME}/control/"):]
@@ -994,10 +1107,11 @@ def _fix_fpk_permissions(fpk_path: Path, control_src: Path | None) -> None:
                 outer_out.addfile(m)
     os.replace(tmp_path, fpk_path)
     log(f"permissions fixed: {fpk_path.name} "
-        f"(cmd/wizard 0755, node+control execs 0755, files 0644, dirs 0755)")
+        f"(cmd/wizard 0755, node/cards/control execs 0755, files 0644, dirs 0755)")
 
 
-def _verify_fpk(fpk_path: Path) -> None:
+def _verify_fpk(fpk_path: Path, require_cards: bool = True,
+                require_real_payload: bool = True) -> None:
     """打包后完整性自检：防止“空文件包”一类回归（曾致 fnOS 报
     “不是有效的 fpk 安装包”）。"""
     import re as _re
@@ -1013,7 +1127,7 @@ def _verify_fpk(fpk_path: Path) -> None:
                 raise BuildError(f"fpk integrity: {name} is empty (size=0)")
         if members["cmd/main"].mode & 0o111 == 0:
             raise BuildError("fpk integrity: cmd/main is not executable")
-        if members["app.tgz"].size < 50 * 1024 * 1024:
+        if require_real_payload and members["app.tgz"].size < 50 * 1024 * 1024:
             raise BuildError(f"fpk integrity: app.tgz suspiciously small "
                              f"({members['app.tgz'].size} bytes)")
         fh = t.extractfile(members["app.tgz"])
@@ -1021,17 +1135,23 @@ def _verify_fpk(fpk_path: Path) -> None:
             raise BuildError("fpk integrity: cannot read app.tgz")
         with tarfile.open(fileobj=fh, mode="r:gz") as inner:
             imembers = {m.name: m for m in inner.getmembers()}
-            for required in (f"{APPNAME}/host/server/index.mjs",
-                             f"{APPNAME}/host/dist/index.html",
-                             f"{APPNAME}/node/node", "shim/gateway.mjs", "ui/config",
-                             "config/strata.env.example", f"{APPNAME}/PAYLOAD-VERSION"):
-                if required not in imembers:
-                    raise BuildError(f"fpk integrity: app.tgz missing {required}")
+            required = [f"{APPNAME}/host/server/index.mjs",
+                        f"{APPNAME}/host/dist/index.html",
+                        f"{APPNAME}/node/node", "shim/gateway.mjs", "ui/config",
+                        "config/strata.env.example", f"{APPNAME}/PAYLOAD-VERSION"]
+            if require_cards:
+                required.append(f"{APPNAME}/cards/{CARDS_BINARY}")
+            for required_name in required:
+                if required_name not in imembers:
+                    raise BuildError(f"fpk integrity: app.tgz missing {required_name}")
             node = imembers[f"{APPNAME}/node/node"]
-            if node.size < 40 * 1024 * 1024:
+            if require_real_payload and node.size < 40 * 1024 * 1024:
                 raise BuildError(f"fpk integrity: node binary too small ({node.size})")
             if node.mode & 0o111 == 0:
                 raise BuildError("fpk integrity: node binary is not executable")
+            cards = imembers.get(f"{APPNAME}/cards/{CARDS_BINARY}")
+            if cards is not None and cards.mode & 0o111 == 0:
+                raise BuildError("fpk integrity: benchmark card renderer is not executable")
             # PAYLOAD-VERSION 必须 LF（CR 会传染 STRATA_APP_VERSION → Control
             # 报 "'0.2.35\r' is not a version number"，下载列表/检查更新全废）。
             pv = inner.extractfile(imembers[f"{APPNAME}/PAYLOAD-VERSION"]).read()
@@ -1116,6 +1236,9 @@ def _verify_signed_fpk(fpk_path: Path, control_src: Path | None) -> None:
             node = imembers.get(f"{APPNAME}/node/node")
             if node is None or not node.mode & 0o111:
                 raise BuildError("signed fpk: packaged Node runtime is not executable")
+            cards = imembers.get(f"{APPNAME}/cards/{CARDS_BINARY}")
+            if cards is not None and not cards.mode & 0o111:
+                raise BuildError("signed fpk: benchmark card renderer lost its executable bit")
             for name, member in imembers.items():
                 if not name.startswith(f"{APPNAME}/control/") or not member.isfile():
                     continue
@@ -1232,14 +1355,16 @@ def stage_pack(ctx: dict) -> None:
 
         if signing:
             # 签名后只读检查。任何 tar/manifest 改写都会破坏签名，绝不调用权限修正。
-            _verify_fpk(final)
+            _verify_fpk(final, require_cards=not ctx.get("stub"),
+                        require_real_payload=not ctx.get("stub"))
             _verify_signed_fpk(final, control_src)
             signed_ok = True
         else:
             # fnpack（尤其 Windows 版）把所有文件写成 0666、无可执行位：node 二进制、
             # 生命周期脚本、control 可执行文件会因此无法运行。打包后重写 tar 权限。
             _fix_fpk_permissions(final, control_src)
-            _verify_fpk(final)
+            _verify_fpk(final, require_cards=not ctx.get("stub"),
+                        require_real_payload=not ctx.get("stub"))
     finally:
         if signing and not signed_ok:
             final.unlink(missing_ok=True)
@@ -1324,6 +1449,9 @@ def stage_smoke(ctx: dict) -> None:
         # 避免宿主环境里设置的更新源影响 smoke 的默认值断言
         "STRATA_FNOS_UPDATE_FEED": "",
     })
+    cards_bin = host_root.parent / "cards" / CARDS_BINARY
+    if cards_bin.is_file():
+        env["STRATA_CARDS_BIN"] = str(cards_bin)
     log(f"smoke: booting host on 127.0.0.1:{port} (no engine; UI/API surface only)")
     host_proc = subprocess.Popen(
         [node, str(host_root / "server" / "index.mjs"),
@@ -1357,6 +1485,10 @@ def stage_smoke(ctx: dict) -> None:
             log(f"  GET /api/native -> {status}")
             if status not in (200, 401):
                 failures.append(f"/api/native returned {status}")
+            status, body3 = _http_probe(f"http://127.0.0.1:{port}/api/native/benchmark/status")
+            log(f"  GET /api/native/benchmark/status -> {status}")
+            if status != 200 or '"rendererAvailable":true' not in body3:
+                failures.append("benchmark card renderer is not available in the packaged payload")
 
         log(f"smoke: booting gateway shim (tcp :{shim_port} -> :{port})")
         shim_proc = subprocess.Popen(
@@ -1402,6 +1534,11 @@ def stage_smoke(ctx: dict) -> None:
                                         "(mayHaveToken injection broken)")
                     if "x-strata-token" not in body:
                         failures.append("adapter token logic missing from served page")
+                status, body = _http_probe(
+                    f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/?monitorWindow=1")
+                log(f"  GET {GATEWAY_PREFIX}/?monitorWindow=1 via shim -> {status}")
+                if status != 200 or "__STRATA_HOST__" not in body:
+                    failures.append("standalone monitor window URL is not served through the gateway")
                 status, body = _http_probe(
                     f"http://127.0.0.1:{shim_port}{GATEWAY_PREFIX}/api/native")
                 log(f"  GET {GATEWAY_PREFIX}/api/native via shim -> {status}")

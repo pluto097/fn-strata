@@ -14,12 +14,14 @@
 - 飞牛 NAS 文件夹选择：聊天目录、模型目录、模型导入、技能导入
 - OpenAI / Anthropic 兼容 API：`/v1`，端口 8791，可配置 API Key
 - 引擎与模型首次使用时按显卡下载，支持断点续传和完整性校验
+- 基准测试与可下载的 2400×1260 分享卡片（随包内置官方离线渲染器）
 - 「更多 → 检查应用更新…」下载新版 fpk；「更多 → 存储位置…」配置目录并迁移数据
 - 官方安装、启动、停止、升级、卸载生命周期，卸载时可保留模型数据
 
 ## 构建
 
-需要 Python ≥ 3.11、Node ≥ 24.12、git。
+完整载荷构建需要 Linux x86_64、Python ≥ 3.11、Node ≥ 24.12、git；
+模板 / stub 构建不要求 Linux。
 
 ```bash
 python tools/fpk-build/build.py                 # 最新 Strata 正式版
@@ -28,7 +30,7 @@ python tools/fpk-build/build.py --rev 1         # 同版本重新打包
 python tools/fpk-build/build.py --smoke         # 追加本地冒烟测试
 ```
 
-默认产物为 `build/fn-strata-<版本>.fpk`。版本号跟随 Strata；同一版本重建才加 `--rev` 后缀。构建会固定上游 tag，校验源码和官方构件，然后应用 fnOS UI 补丁、执行类型检查、构建前端并用 fnpack 打包。
+默认产物为 `build/fn-strata-<版本>.fpk`。版本号跟随 Strata；同一版本重建才加 `--rev` 后缀。构建会固定上游 tag，校验源码和官方构件，然后应用 fnOS 界面与宿主补丁、嵌入基准卡片渲染器、执行类型检查、构建前端并用 fnpack 打包。
 
 ### 本地签名（Linux）
 

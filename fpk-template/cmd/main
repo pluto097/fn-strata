@@ -133,6 +133,9 @@ setup_env() {
   # "set STRATA_REAL_ENGINE=1"。NAS 真实部署必须开启。
   export STRATA_REAL_ENGINE="1"
   export STRATA_CONTROL_DIR="${STRATA_DIR}/control"
+  # 基准测试分享卡片：官方 AppImage 中的离线渲染器随包放在 cards/。
+  # 宿主优先读取这个变量；文件缺失时仍由上游退回到无图片的速度摘要。
+  [ -x "${STRATA_DIR}/cards/strata-cards" ] && export STRATA_CARDS_BIN="${STRATA_DIR}/cards/strata-cards"
   [ -n "${TRIM_API_TOKEN:-}" ] && export TRIM_API_TOKEN
 
   # --- 统一网关适配器 ---

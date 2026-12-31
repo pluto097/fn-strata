@@ -11,10 +11,14 @@ Strata 官方仓库/Releases 与 nodejs.org 获取源码与构件，逐一校验
 - 许可：MIT License（© Niko1221 及贡献者）
 - 本仓库使用的官方构件（以构建时实际下载为准）：
   - Strata 源码（git tag 钉定，`app/host` 目录）：App Host 服务端
-    （`server/`，原样使用）与 Web UI 源码（`src/`、`public/`，以官方源码 +
-    `vite build --base=./` 构建参数重建，不改一行代码）。
+    （`server/`）与 Web UI 源码（`src/`、`public/`，以官方源码 +
+    `vite build --base=./` 重建）。fnOS 打包器在构建期应用网关、HTTP 兼容和
+    回环地址补丁，上游源码检出本身保持原样。
   - `strata-control-<版本>-linux-x86_64.tar.gz`：Control/Terminal 官方独立包
     （内嵌 CPython 3.12 与哈希锁定的 Python 依赖），SHA-256 校验。
+  - 官方 Linux AppImage 内的 `strata-cards`：离线基准测试分享卡片渲染器，
+    SHA-256 校验后原样随包分发；其字体、图标与第三方许可声明随程序放在
+    `cards/licenses/`（来源：上游 `app/cards/licenses/`）。
   - `strata-feed.json`（及 `.sig`）：官方更新 feed，Strata 运行时据此下载引擎与
     组件（Ed25519 签名，公钥见上游仓库 `terminal/strata_control/update_keys.json`）。
   - DeepSeek Harness 组件：**不随 fpk 分发**；agent 会话功能按上游设计优雅

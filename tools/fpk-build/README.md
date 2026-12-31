@@ -1,8 +1,10 @@
 # fpk 构建管线
 
-把 Strata 官方源码与构件打包为飞牛 fnOS 原生 `.fpk` 应用（源码模式 v2：
-全管线 Windows/Linux/macOS 可跑，无需 Linux/WSL）。仅依赖 Python 3.11+
-标准库（`tomllib` 需要 3.11+）；UI 构建另需 Node ≥24.12 与 git。
+把 Strata 官方源码与构件打包为飞牛 fnOS 原生 `.fpk` 应用（源码模式 v2）。
+宿主与 UI 都从上游源码构建；基准测试分享卡片所需的 `strata-cards` 只从官方
+AppImage 中取用。完整载荷构建需在 Linux x86_64 上执行（现有发布工作流满足）；
+模板 / stub 构建仍可在其他平台运行。仅依赖 Python 3.11+ 标准库（`tomllib`
+需要 3.11+）；UI 构建另需 Node ≥24.12 与 git。
 
 ## 用法
 
@@ -45,10 +47,10 @@ python tools/fpk-build/verify_release.py --selftest
 
 | 阶段 | 内容 | 平台要求 |
 | --- | --- | --- |
-| fetch | git 稀疏克隆 Strata 源码（tag 钉定）；下载 Control tar.gz、nodejs.org Node、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
-| verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对） | 任意 |
-| build-ui | `npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码 → 校验全部 fnOS 补丁锚点后应用 → `npm run typecheck` → `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
-| assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；`npm pack @trimjs/web-app` 内置目录选择 SDK 为 `app/shim/vendor/trim-sdk.js`（失败仅警告）；`--changelog` 注入 manifest `changelog=`；写版本与溯源 | 任意（图标需 Pillow；SDK 需 npm） |
+| fetch | git 稀疏克隆 Strata 源码（tag 钉定，含 host、cards、desktop scripts）；下载 Control tar.gz、nodejs.org Node、官方 AppImage、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
+| verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对）；AppImage SHA-256 vs SHA256SUMS | 任意 |
+| build-ui | `npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码 → 校验全部 fnOS 源码补丁锚点后应用（含 HTTP UUID 兼容、回环 API 地址、监控弹窗）→ `npm run typecheck` → `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
+| assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + AppImage 中提取的 `cards/strata-cards` + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；`npm pack @trimjs/web-app` 内置目录选择 SDK 为 `app/shim/vendor/trim-sdk.js`（失败仅警告）；用上游样例实际渲染一次卡片并校验 PNG；`--changelog` 注入 manifest `changelog=`；写版本与溯源 | 真实载荷需 Linux x86_64（图标需 Pillow；SDK 需 npm） |
 | pack | 默认调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；显式传 `--cert/--key` 时只在 POSIX 上准备权限并让 fnpack 直接签名 | 未签名任意；签名 Linux/POSIX |
 | smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
 
@@ -56,10 +58,11 @@ python tools/fpk-build/verify_release.py --selftest
 
 | 构件 | 来源 | 校验 |
 | --- | --- | --- |
-| App Host 服务端 | Strata 源码 `app/host/server`（原样） | git tag 钉定 |
-| Web UI | Strata 源码 `app/host`（`vite build --base=./`，零代码修改） | dist 相对路径断言 |
+| App Host 服务端 | Strata 源码 `app/host/server` + 构建期 fnOS 补丁 | git tag 钉定；补丁锚点先校验后写入 |
+| Web UI | Strata 源码 `app/host` + 构建期 fnOS 补丁（`vite build --base=./`） | 类型检查、补丁锚点校验、dist 相对路径断言 |
 | Node 运行时 | nodejs.org 官方 linux-x64 构建 | SHA-256 vs Strata 官方 `fetch-node.sh` 记录值 |
 | Control | 官方 release `strata-control-*-linux-x86_64.tar.gz` | SHA-256 vs feed + SHA256SUMS.txt |
+| 基准测试卡片渲染器 | 官方 release AppImage 内的 `strata-cards` 及其许可文件 | AppImage SHA-256 vs SHA256SUMS.txt；样例渲染并校验 2400×1260 PNG；哈希记录到 `PAYLOAD-VERSION` |
 | feed | 官方 release | Ed25519 验签（公钥取自对应 tag 的 `update_keys.json`，与运行时 `strata update` 同一信任链） |
 | 官方应用图标 | Strata 源码 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512 RGBA） | 记录 sha256 到 `PAYLOAD-VERSION`；Pillow LANCZOS 生成 64/256 |
 
@@ -67,8 +70,8 @@ python tools/fpk-build/verify_release.py --selftest
 
 **重要——fnpack 的 manifest checksum**：fnpack 打包时会在 manifest 中写入
 `checksum = md5(app.tgz)`，fnOS 安装时校验该值。Windows 版 fnpack 把所有文件
-写成 0666（无可执行位），管线在打包后重写 tar 权限（node/control 可执行文件、
-cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做完整性自检
+写成 0666（无可执行位），管线在打包后重写 tar 权限（node、卡片渲染器、control
+可执行文件、cmd 脚本 → 0755）并**同步重算 manifest 中的 checksum**，最后做完整性自检
 （条目、size、可执行位、checksum 一致性）——缺任何一步都会导致安装报
 “不是有效的 fpk 安装包”或运行时无法启动。
 
@@ -139,9 +142,9 @@ smoke 删除 masked 断言、加 `fnos-legacy-hidden` 不存在断言。我们�
 ## 历史说明
 
 v1 采用“官方 AppImage 解包”路线（需 Linux/WSL 解 squashfs）。v2 改为源码
-模式后该路线移除（`extract_appimage.sh` 已删除，历史见 git）。AppImage 路线
-的唯一优势是构件字节级等同官方安装包，但无法支持统一网关（UI 需前缀适配），
-且引入 Linux 依赖；源码模式构件同样全部官方、可校验，且全平台可构建。
+模式后该路线移除（`extract_appimage.sh` 已删除，历史见 git）。目前宿主与 UI
+仍由源码构建；只对上游未单独发布、仅随桌面版分发的 `strata-cards` 局部解包
+官方 AppImage，因此真实载荷装配需要 Linux x86_64。
 
 ## 版本钉定
 
