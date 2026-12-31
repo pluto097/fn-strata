@@ -1,0 +1,510 @@
+diff --git a/app/host/server/benchmark.mjs b/app/host/server/benchmark.mjs
+index 1f03141..dc07a53 100644
+--- a/app/host/server/benchmark.mjs
++++ b/app/host/server/benchmark.mjs
+@@ -136,6 +136,40 @@ export function stagePayload(id, instance, { maxContext, now = Date.now } = {})
+ }
+ 
+ const round1 = n => Math.round(n * 10) / 10;
++const STAGE_RETRY_DEFAULT_MS = 350;
++const STAGE_MAX_ATTEMPTS = 3;
++const STAGE_BUSY = /(?:batch\s+)?mtp\s+slot|engine is busy|model is busy|already (?:running|generating)|too many concurrent/i;
++
++/** A stage error kept separate from programming errors so only safe failures are retried. */
++function stageError(message, { status = 0, transient = false } = {}) {
++  const error = new Error(message);
++  error.name = 'StageError';
++  error.status = status;
++  error.transient = transient;
++  return error;
++}
++
++/** Safe text for the job screen and logs; no local paths or credentials. */
++function stageErrorText(error) {
++  return String(error?.message ?? error ?? 'The stage failed.')
++    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ')
++    .replace(/\b(?:sk|ghp|hf)_[A-Za-z0-9_-]{8,}\b/g, '')
++    .replace(/(?:[A-Za-z]:\\|\/)[^\s"'<>]+/g, '[path]')
++    .replace(/\s+/g, ' ')
++    .trim()
++    .slice(0, 240) || 'The stage failed.';
++}
++
++const retryableHttp = status => [408, 409, 425, 429, 500, 502, 503, 504].includes(status);
++
++function pause(ms, signal) {
++  return new Promise(resolve => {
++    if (signal?.aborted || ms <= 0) return resolve();
++    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
++    const timer = setTimeout(done, ms);
++    signal?.addEventListener('abort', done, { once: true });
++  });
++}
+ 
+ /** Remove directory paths, drive letters, file extensions, tokens, and control characters from a display string. */
+ export function sanitizeLabel(raw, { max = 96, fallback = '' } = {}) {
+@@ -547,10 +581,13 @@ async function runSingleStage({
+     if (!response.ok) {
+       let msg = `Engine returned HTTP ${response.status}.`;
+       try {
+-        const errBody = await response.json();
+-        if (errBody?.error?.message) msg = String(errBody.error.message);
++        const raw = await response.text();
++        let errBody = null;
++        try { errBody = JSON.parse(raw); } catch { /* plain-text engine error */ }
++        const detail = String(errBody?.error?.message ?? errBody?.error ?? errBody?.message ?? raw ?? '').trim();
++        if (detail) msg = detail.slice(0, 400);
+       } catch { /* ignore */ }
+-      throw new Error(msg);
++      throw stageError(msg, { status: response.status, transient: retryableHttp(response.status) || STAGE_BUSY.test(msg) });
+     }
+ 
+     const contentType = String(response.headers?.get?.('content-type') ?? '').toLowerCase();
+@@ -572,12 +609,17 @@ async function runSingleStage({
+       const decoder = new TextDecoder('utf-8');
+       let buffer = '';
+       let eventData = '';
++      let sawDone = false;
++      let endedNormally = false;
+       const processEvent = raw => {
+         const trimmed = raw.trim();
+-        if (!trimmed || trimmed === '[DONE]') return trimmed === '[DONE]';
++        if (!trimmed || trimmed === '[DONE]') return;
+         let parsed;
+-        try { parsed = JSON.parse(trimmed); } catch { return false; }
+-        if (parsed?.error) throw new Error(parsed.error.message ?? 'Benchmark stage failed.');
++        try { parsed = JSON.parse(trimmed); } catch { return; }
++        if (parsed?.error) {
++          const message = String(typeof parsed.error === 'string' ? parsed.error : parsed.error.message ?? 'Benchmark stage failed.');
++          throw stageError(message, { transient: STAGE_BUSY.test(message) });
++        }
+         if (parsed?.timings) timings = parsed.timings;
+         if (parsed?.usage) usage = parsed.usage;
+         const choice = parsed?.choices?.[0];
+@@ -596,11 +638,11 @@ async function runSingleStage({
+           chars += piece.length;
+           emitLive();
+         }
+-        return false;
+       };
+       try {
+-        let doneStream = false;
+-        while (!doneStream && !stageController.signal.aborted) {
++        // Read through EOF after [DONE]. Some engines release their MTP
++        // drafting slot only when the previous response has fully closed.
++        while (!stageController.signal.aborted) {
+           const { done, value } = await reader.read();
+           if (stageController.signal.aborted) break;
+           if (done) {
+@@ -613,37 +655,40 @@ async function runSingleStage({
+             const line = buffer.slice(0, nl).trimEnd();
+             buffer = buffer.slice(nl + 1);
+             if (!line) {
+-              if (eventData) {
+-                const isEnd = processEvent(eventData);
++              if (eventData && !sawDone) {
++                processEvent(eventData);
+                 eventData = '';
+-                if (isEnd) { doneStream = true; break; }
+               }
+             } else if (line.startsWith('data:')) {
+               const data = line.slice(5).trimStart();
+-              if (eventData.endsWith('}') && (data.startsWith('{') || data === '[DONE]')) {
+-                const isEnd = processEvent(eventData);
++              if (!sawDone && eventData.endsWith('}') && (data.startsWith('{') || data === '[DONE]')) {
++                processEvent(eventData);
+                 eventData = '';
+-                if (isEnd) { doneStream = true; break; }
+               }
+-              eventData += (eventData ? '\n' : '') + data;
+-              if (eventData === '[DONE]') { eventData = ''; doneStream = true; break; }
++              if (!sawDone) eventData += (eventData ? '\n' : '') + data;
++              if (eventData === '[DONE]') { eventData = ''; sawDone = true; }
+             }
+           }
+-          if (done) break;
++          if (done) { endedNormally = true; break; }
+         }
+-        if (eventData && !stageController.signal.aborted) processEvent(eventData);
++        if (eventData && !stageController.signal.aborted && !sawDone) processEvent(eventData);
+       } catch (err) {
+         if (userSignal?.aborted) throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
+         if (!capped) throw err;
+       } finally {
+         offAbort();
+-        try { await reader.cancel(); } catch { /* ignore */ }
++        if (!endedNormally || stageController.signal.aborted) {
++          try { await reader.cancel(); } catch { /* ignore */ }
++        }
+         try { reader.releaseLock(); } catch { /* ignore */ }
+       }
+     }
+   } catch (err) {
+     if (userSignal?.aborted) throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
+-    if (!capped) throw err;
++    if (!capped) {
++      if (err?.name === 'StageError') throw err;
++      throw stageError(`The engine connection ended during the ${stage.label} stage: ${err?.message ?? err}`, { transient: true });
++    }
+   } finally {
+     clearTimeout(capTimer);
+     clearTimeout(guardTimer);
+@@ -719,6 +764,9 @@ export async function runFourStageBenchmark({
+   buildVersion = '',
+   stageBudgetMs = DEFAULT_WRITE_BUDGET_MS,
+   prefillTimeoutMs = DEFAULT_PREFILL_TIMEOUT_MS,
++  waitForIdle = null,
++  stageAttempts = 2,
++  retryDelayMs = STAGE_RETRY_DEFAULT_MS,
+   onProgress = () => {},
+   now = Date.now,
+ }) {
+@@ -739,7 +787,7 @@ export async function runFourStageBenchmark({
+ 
+   const publish = (activeIndex, summary) => {
+     const totalPct = Math.round(
+-      stageStates.reduce((acc, st) => acc + (st.state === 'done' || st.state === 'skipped' ? 100 : st.pct), 0) / stageStates.length,
++      stageStates.reduce((acc, st) => acc + (['done', 'skipped', 'failed'].includes(st.state) ? 100 : st.pct), 0) / stageStates.length,
+     );
+     const active = stageStates[activeIndex];
+     const remainingWriteStages = BENCHMARK_STAGES.slice(activeIndex + 1).filter(s => s.kind === 'write');
+@@ -771,62 +819,125 @@ export async function runFourStageBenchmark({
+   };
+ 
+   const rows = {};
++  const stageErrors = [];
++  const attemptsAllowed = Math.max(1, Math.min(STAGE_MAX_ATTEMPTS, Number.isFinite(stageAttempts) ? Math.trunc(stageAttempts) : 2));
++  const cancelled = () => signal?.aborted
++    ? Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true })
++    : null;
++  const settle = async stage => {
++    if (typeof waitForIdle !== 'function') return;
++    const stop = cancelled();
++    if (stop) throw stop;
++    try {
++      await waitForIdle({ stage: stage.id, signal });
++    } catch (error) {
++      if (signal?.aborted) throw cancelled();
++      const reason = stageErrorText(error);
++      const failure = stageError(
++        `The benchmark stopped after ${stage.label}: the model did not become idle (${reason}).`,
++        { transient: false, cause: error },
++      );
++      failure.details = [{ stage: stage.id, label: stage.label, message: reason }];
++      throw failure;
++    }
++  };
++
+   for (let i = 0; i < BENCHMARK_STAGES.length; i++) {
+-    if (signal?.aborted) throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
++    const stopStart = cancelled();
++    if (stopStart) throw stopStart;
+     const stage = BENCHMARK_STAGES[i];
++    let row = null;
++    let failure = null;
++    let attempts = 0;
+     stageStates[i].state = 'running';
+-    publish(i, `Benchmarking ${stage.label}…`);
+ 
+-    try {
+-      const row = await runSingleStage({
+-        stage,
+-        instance,
+-        fetcher,
+-        userSignal: signal,
+-        maxContext,
+-        stageBudgetMs,
+-        prefillTimeoutMs,
+-        now,
+-        onTick: tick => {
+-          stageStates[i].tps = tick.tps;
+-          stageStates[i].pct = tick.pct;
+-          stageStates[i].elapsedMs = tick.elapsedMs;
+-          stageStates[i].remainingMs = tick.remainingMs;
+-          publish(i, tick.tps ? `${stage.label}: ${tick.tps} tok/s` : `Benchmarking ${stage.label}…`);
+-        },
+-      });
+-      if (row && row.tps > 0) {
+-        rows[stage.id] = row;
+-        stageStates[i].state = 'done';
+-        stageStates[i].tps = row.tps;
+-        stageStates[i].est = row.est === true;
+-        stageStates[i].n = row.n ?? null;
+-        stageStates[i].pct = 100;
+-        stageStates[i].remainingMs = 0;
+-      } else {
+-        stageStates[i].state = 'skipped';
+-        stageStates[i].pct = 100;
+-        stageStates[i].remainingMs = 0;
+-      }
+-    } catch (err) {
+-      if (signal?.aborted || err?.cancelled || err?.name === 'AbortError') {
+-        throw Object.assign(new Error('Benchmark stopped.'), { name: 'AbortError', cancelled: true });
++    while (attempts < attemptsAllowed && !row) {
++      attempts += 1;
++      const stop = cancelled();
++      if (stop) throw stop;
++      publish(i, attempts === 1 ? `Benchmarking ${stage.label}…` : `Retrying ${stage.label}…`);
++      try {
++        row = await runSingleStage({
++          stage,
++          instance,
++          fetcher,
++          userSignal: signal,
++          maxContext,
++          stageBudgetMs,
++          prefillTimeoutMs,
++          now,
++          onTick: tick => {
++            stageStates[i].tps = tick.tps;
++            stageStates[i].pct = tick.pct;
++            stageStates[i].elapsedMs = tick.elapsedMs;
++            stageStates[i].remainingMs = tick.remainingMs;
++            publish(i, tick.tps ? `${stage.label}: ${tick.tps} tok/s` : `Benchmarking ${stage.label}…`);
++          },
++        });
++        if (!row || !(row.tps > 0)) {
++          row = null;
++          failure = stageError('The stage ended without a measurable speed.', { transient: true });
++        }
++      } catch (error) {
++        if (signal?.aborted || error?.cancelled || error?.name === 'AbortError') throw cancelled();
++        row = null;
++        failure = error;
+       }
+-      // A single stage failing leaves that row omitted (shown as a dash) unless every writing stage fails.
+-      stageStates[i].state = 'skipped';
++      if (row) break;
++      if (!failure?.transient || attempts >= attemptsAllowed) break;
++      // A stage error can mean the engine still owns the previous conversation
++      // (Qwen4 MTP rejects an overlapping request). Never retry until it is idle.
++      await settle(stage);
++      await pause(Math.max(0, Number(retryDelayMs) || 0), signal);
++    }
++
++    if (row) {
++      rows[stage.id] = row;
++      stageStates[i].state = 'done';
++      stageStates[i].tps = row.tps;
++      stageStates[i].est = row.est === true;
++      stageStates[i].n = row.n ?? null;
+       stageStates[i].pct = 100;
+       stageStates[i].remainingMs = 0;
++      publish(i, `Finished ${stage.label}`);
++    } else {
++      const message = stageErrorText(failure);
++      stageStates[i].state = 'failed';
++      stageStates[i].error = message;
++      stageStates[i].pct = 100;
++      stageStates[i].remainingMs = 0;
++      stageErrors.push({
++        stage: stage.id,
++        label: stage.label,
++        message,
++        status: Number.isSafeInteger(failure?.status) ? failure.status : 0,
++        attempts,
++        elapsedMs: now() - startedAt,
++      });
++      publish(i, `${stage.label} failed: ${message}`);
+     }
+-    publish(i, `Finished ${stage.label}`);
++
++    // Even a failed HTTP request may leave an engine slot closing. Let the
++    // model return to idle before the next stage starts its own request.
++    if (i < BENCHMARK_STAGES.length - 1) await settle(stage);
+   }
+ 
+-  const writingSpeeds = ['conv', 'struct', 'prose']
+-    .map(k => rows[k]?.tps)
+-    .filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+-  if (!writingSpeeds.length) {
+-    throw new Error('The benchmark did not record a writing speed. Make sure the model is responding and try again.');
++  const missing = BENCHMARK_STAGES.filter(stage => !(Number.isFinite(rows[stage.id]?.tps) && rows[stage.id].tps > 0));
++  if (missing.length) {
++    const details = stageErrors.length
++      ? stageErrors
++      : missing.map(stage => ({ stage: stage.id, label: stage.label, message: 'No measurable speed was recorded.', status: 0, attempts: 1, elapsedMs: now() - startedAt }));
++    const failure = stageError(
++      `The benchmark did not complete all four stages. ${details.map(item => `${item.label}: ${item.message}`).join('; ')}`,
++      { transient: false },
++    );
++    failure.stageErrors = details;
++    failure.details = details.map(item => ({ stage: item.stage, message: item.message }));
++    throw failure;
+   }
+ 
++  const writingSpeeds = ['conv', 'struct', 'prose'].map(k => rows[k].tps);
++
+   const topTps = Math.max(...writingSpeeds);
+   const hw = resolveActiveHardware({ instance, nativeHardware, hostHardware, backend });
+   const installedRow = catalog?.families
+diff --git a/app/host/server/native-control.mjs b/app/host/server/native-control.mjs
+index c18b36e..7f98440 100644
+--- a/app/host/server/native-control.mjs
++++ b/app/host/server/native-control.mjs
+@@ -2122,6 +2122,35 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
+   }
+  }
+  function ensurePoll(){if(!timer){timer=setInterval(()=>void poll(),2000);timer.unref?.();}void poll();}
++ /* The four-stage benchmark sends four requests to the same model. Some
++     engines (Qwen4 with MTP drafting) reject a new request while the previous
++     conversation still owns a draft slot. Wait for two consecutive idle
++     readings before the benchmark is allowed to send the next stage. */
++ function waitForBenchmarkIdle(instance,signal){
++   const pauseForIdle=ms=>new Promise(resolve=>{if(signal.aborted)return resolve();const done=()=>{clearTimeout(timer);signal.removeEventListener('abort',done);resolve();};const timer=setTimeout(done,ms);signal.addEventListener('abort',done,{once:true});});
++   return (async()=>{
++    const deadline=Date.now()+15_000;let idle=0;
++    while(Date.now()<deadline){
++     if(signal.aborted)throw new DOMException('Stopped','AbortError');
++     let known=false,ready=false;
++     try{
++      const response=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${instance.key}`},signal});
++      if(response.ok){
++       const body=await response.json(),live=body?.live;
++       if(live&&typeof live==='object'){
++        known=true;
++        const state=String(live.state??''),running=Number(live.running)||0,queued=Number(live.queued)||0;
++        ready=(!state||state==='idle'||state==='unloaded')&&running===0&&queued===0;
++       }
++      }
++     }catch(error){if(signal.aborted)throw error;}
++     if(!known){await pauseForIdle(250);return;}
++     if(ready){if(++idle>=2)return;}else idle=0;
++     await pauseForIdle(80);
++    }
++    throw new Error('The model did not become idle after the previous benchmark stage. It may still be finishing that request.');
++   })();
++  }
+  async function benchmark(job,args={}){
+   const instance=resolveInstance(args.instanceId);
+   job.instanceId=instance.id;
+@@ -2150,6 +2179,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
+    buildVersion:thisAppVersion()??control?.version??'',
+    ...(Number.isFinite(args.stageBudgetMs)?{stageBudgetMs:args.stageBudgetMs}:{}),
+    ...(Number.isFinite(args.prefillTimeoutMs)?{prefillTimeoutMs:args.prefillTimeoutMs}:{}),
++   waitForIdle:()=>waitForBenchmarkIdle(instance,job.abort.signal),
+    onProgress:progress=>{
+     if(job.state!=='running')return;
+     job.progress=progress;
+diff --git a/app/host/src/components/BenchmarkDialog.tsx b/app/host/src/components/BenchmarkDialog.tsx
+index 9b69d5b..8d3e3cc 100644
+--- a/app/host/src/components/BenchmarkDialog.tsx
++++ b/app/host/src/components/BenchmarkDialog.tsx
+@@ -53,9 +53,10 @@ interface StageProgress {
+   id: 'conv' | 'struct' | 'prose' | 'prefill';
+   label: string;
+   kind: 'write' | 'read';
+-  state: 'pending' | 'running' | 'done' | 'skipped';
++  state: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
+   tps: number | null;
+   est?: boolean;
++  error?: string;
+   n?: number | null;
+   pct: number;
+   elapsedMs: number;
+@@ -175,9 +176,12 @@ function BenchmarkSheet({
+   const native = useNative();
+   const hardware = useStore(s => s.hardware);
+   const [closing, setClosing] = useState(false);
+-  const [phase, setPhase] = useState<'ready' | 'loading' | 'running' | 'result' | 'stopped'>('ready');
++  const [phase, setPhase] = useState<'ready' | 'loading' | 'starting' | 'running' | 'result' | 'stopped'>('ready');
+   const [loadJobId, setLoadJobId] = useState<string>('');
+-  const [benchJobId, setBenchJobId] = useState<string>('');
++  // null means "look for an already running job when the dialog opens".
++  // An empty string means this dialog is starting its own job and must not
++  // attach to an older, already finished job.
++  const [benchJobId, setBenchJobId] = useState<string | null>(null);
+   const [error, setError] = useState('');
+   const [report, setReport] = useState<BenchmarkReport | null>(null);
+   const [previousReport, setPreviousReport] = useState<BenchmarkReport | null>(null);
+@@ -198,6 +202,8 @@ function BenchmarkSheet({
+   const mounted = useRef(true);
+   const startedOnce = useRef(false);
+   const renderSeq = useRef(0);
++  const startSeq = useRef(0);
++  const cancelStart = useRef(false);
+ 
+   useEffect(() => {
+     mounted.current = true;
+@@ -231,7 +237,7 @@ function BenchmarkSheet({
+ 
+   const activeBenchJob = useMemo(() => {
+     if (!native?.jobs) return undefined;
+-    if (benchJobId) return native.jobs.find(j => j.id === benchJobId);
++    if (benchJobId !== null) return benchJobId ? native.jobs.find(j => j.id === benchJobId) : undefined;
+     return native.jobs.find(j => j.kind === 'benchmark' && j.state === 'running');
+   }, [native?.jobs, benchJobId]);
+ 
+@@ -241,20 +247,40 @@ function BenchmarkSheet({
+   }, [native?.jobs, loadJobId]);
+ 
+   async function startBenchmark(instanceId: string) {
++    const seq = ++startSeq.current;
++    cancelStart.current = false;
+     setError('');
+     setNotice('');
+     setConfirmed(false);
+     setCardFallback('');
+-    setPhase('running');
++    setBenchJobId('');
++    setPhase('starting');
+     try {
+       const started = await nativeAction<NativeJob>('operations', {
+         kind: 'benchmark',
+         args: { instanceId },
+       });
+-      if (!mounted.current) return;
++      if (!mounted.current || seq !== startSeq.current) {
++        if (cancelStart.current || !mounted.current) {
++          await api.post(`/api/native/operations/${started.id}/cancel`, {}).catch(() => undefined);
++          if (mounted.current && cancelStart.current) {
++            cancelStart.current = false;
++            setPhase(previousReport ? 'stopped' : 'ready');
++          }
++        }
++        return;
++      }
+       setBenchJobId(started.id);
++      setPhase('running');
+     } catch (e) {
+       if (!mounted.current) return;
++      if (seq !== startSeq.current) {
++        if (cancelStart.current) {
++          cancelStart.current = false;
++          setPhase(previousReport ? 'stopped' : 'ready');
++        }
++        return;
++      }
+       setError(e instanceof Error ? e.message : String(e));
+       setPhase(previousReport ? 'stopped' : 'ready');
+     }
+@@ -401,6 +427,11 @@ function BenchmarkSheet({
+   }, [phase, report, style, showGpu, showCpu, showRam, closing]);
+ 
+   async function stopActive() {
++    if (phase === 'starting') {
++      cancelStart.current = true;
++      startSeq.current += 1;
++      return;
++    }
+     const id = phase === 'loading' ? loadJobId : activeBenchJob?.id;
+     if (!id) { setPhase('ready'); return; }
+     try {
+@@ -532,7 +563,7 @@ function BenchmarkSheet({
+     </>
+   ) : phase === 'loading' ? (
+     <Btn icon="stop" onClick={() => void stopActive()}>{tr('Cancel')}</Btn>
+-  ) : phase === 'running' ? (
++  ) : phase === 'running' || phase === 'starting' ? (
+     <Btn icon="stop" onClick={() => void stopActive()}>{tr('Stop')}</Btn>
+   ) : phase === 'stopped' ? (
+     <>
+@@ -684,7 +715,7 @@ function BenchmarkSheet({
+         </div>
+       )}
+ 
+-      {phase === 'running' && (
++      {(phase === 'running' || phase === 'starting') && (
+         <div>
+           <div className="bench-progress-head">
+             <div className="bench-progress-head__left">

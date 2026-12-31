@@ -252,6 +252,13 @@ export function state() {
                             and "window.open(`${prefix}/?monitorWindow=1`" in new
                             for rel, new in changes))
 
+    def test_previous_added_files_are_removed_before_reapplying(self):
+        added = self.root / "src" / "lib" / "fnos-uuid.ts"
+        added.parent.mkdir(parents=True)
+        added.write_text("stale", encoding="utf-8")
+        ui_patches.remove_fnos_added_files(self.root)
+        self.assertFalse(added.exists())
+
     def test_pack_permission_repair_keeps_card_helper_executable(self):
         import hashlib
         import io
@@ -283,6 +290,19 @@ export function state() {
         self.assertEqual(modes["fn-strata/cards/strata-cards"], 0o755)
         self.assertEqual(modes["fn-strata/node/node"], 0o755)
         self.assertIn(hashlib.md5(outer_extract_app(fpk)).hexdigest(), manifest)
+
+    def test_benchmark_reliability_patch_targets_stage_wait_retry_and_rerun(self):
+        patch = build.PATCH_DIR / "benchmark-reliability.patch"
+        self.assertTrue(patch.is_file())
+        text = patch.read_text(encoding="utf-8")
+        for target in ("app/host/server/benchmark.mjs",
+                       "app/host/server/native-control.mjs",
+                       "app/host/src/components/BenchmarkDialog.tsx"):
+            self.assertIn(f"diff --git a/{target} b/{target}", text)
+        self.assertIn("waitForBenchmarkIdle", text)
+        self.assertIn("STAGE_BUSY", text)
+        self.assertIn("setPhase('starting')", text)
+        self.assertIn("cancelStart", text)
 
 
 def outer_extract_app(fpk: Path) -> bytes:

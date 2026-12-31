@@ -54,7 +54,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as vr  # noqa: E402
-from ui_patches import UIPatchError, apply_fnos_ui_patches  # noqa: E402
+from ui_patches import UIPatchError, apply_fnos_ui_patches, remove_fnos_added_files  # noqa: E402
 from server_patches import ServerPatchError, apply_fnos_server_patches  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -76,6 +76,8 @@ APPNAME = "fn-strata"
 OFFICIAL_ICON_NAME = "strata-app-icon.png"
 # 官方 AppImage 随桌面版携带的离线基准测试卡片渲染器。
 CARDS_BINARY = "strata-cards"
+PATCH_DIR = Path(__file__).resolve().parent / "patches"
+SOURCE_PATCHES = ("benchmark-reliability.patch",)
 
 
 class BuildError(RuntimeError):
@@ -529,15 +531,34 @@ def _patch_source_for_fnos(work: Path) -> None:
     # Earlier builds patch this checkout in place. Restore it first so a failed
     # run cannot leave an old half-patch behind and be mistaken for success.
     _git(["reset", "--hard", "--quiet", "HEAD"], cwd=root)
+    remove_fnos_added_files(work)
     marker = work / "src" / ".fnos-ui-patch"
     marker.unlink(missing_ok=True)
+    patches = [PATCH_DIR / name for name in SOURCE_PATCHES]
+    # Large, multi-file fixes live as ordinary git patches. Check them against
+    # the pristine checkout before any Python anchor patch writes a file.
+    for patch in patches:
+        if not patch.is_file():
+            raise BuildError(f"fnOS source patch missing: {patch}")
+        proc = subprocess.run(["git", "apply", "--check", str(patch)], cwd=root,
+                              capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise BuildError(f"fnOS source patch does not apply: {patch.name}\n"
+                             f"{(proc.stderr or proc.stdout).strip()[-2000:]}")
     try:
         ui_applied = apply_fnos_ui_patches(work)
         server_applied = apply_fnos_server_patches(work)
     except (UIPatchError, ServerPatchError) as exc:
         raise BuildError(str(exc)) from exc
+    for patch in patches:
+        proc = subprocess.run(["git", "apply", str(patch)], cwd=root,
+                              capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise BuildError(f"fnOS source patch failed to apply: {patch.name}\n"
+                             f"{(proc.stderr or proc.stdout).strip()[-2000:]}")
     _write_lf(marker, f"{ui_applied} UI + {server_applied} server patches applied this run\n")
-    log(f"fnOS source patches: {ui_applied} UI + {server_applied} server applied to app/host")
+    log(f"fnOS source patches: {ui_applied} UI + {server_applied} server + "
+        f"{len(patches)} git patch(es) applied to app/host")
 
 
 def stage_build_ui(ctx: dict) -> None:

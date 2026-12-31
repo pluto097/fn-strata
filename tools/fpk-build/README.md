@@ -49,7 +49,7 @@ python tools/fpk-build/verify_release.py --selftest
 | --- | --- | --- |
 | fetch | git 稀疏克隆 Strata 源码（tag 钉定，含 host、cards、desktop scripts）；下载 Control tar.gz、nodejs.org Node、官方 AppImage、SHA256SUMS、feed、feed 签名、官方 Ed25519 公钥 | 任意（有网络 + git） |
 | verify | feed Ed25519 验签；Control SHA-256（与 SHA256SUMS 交叉核对）；Node SHA-256（与 fetch-node.sh 记录值比对）；AppImage SHA-256 vs SHA256SUMS | 任意 |
-| build-ui | `npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码 → 校验全部 fnOS 源码补丁锚点后应用（含 HTTP UUID 兼容、回环 API 地址、监控弹窗）→ `npm run typecheck` → `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
+| build-ui | `npm ci`（lock 未变时跳过）→ 恢复缓存的官方源码 → 校验全部 fnOS 源码补丁锚点后应用（含 HTTP UUID 兼容、回环 API 地址、监控弹窗，以及基准阶段的空闲等待、有限重试和再次运行隔离）→ `npm run typecheck` → `vite build --base=./`；把硬编码根绝对资源（`/icons/*`、`/brand/*`、`/examples/*`、`/strata-done-sound.wav`）改写为 `./…` 并断言无残留 | Node ≥24.12 |
 | assemble | 官方 server 源码 + 重建 dist + Node 二进制 + Control + AppImage 中提取的 `cards/strata-cards` + 模板 → `build/fpk-root/`；用官方 `icon.png` 生成 `ICON.PNG`(64)/`ICON_256.PNG`(256)/`ui/images/icon_64|256.png`；`npm pack @trimjs/web-app` 内置目录选择 SDK 为 `app/shim/vendor/trim-sdk.js`（失败仅警告）；用上游样例实际渲染一次卡片并校验 PNG；`--changelog` 注入 manifest `changelog=`；写版本与溯源 | 真实载荷需 Linux x86_64（图标需 Pillow；SDK 需 npm） |
 | pack | 默认调用 `fnpack build --nosign`（缺失时自动下载官方 fnpack）；显式传 `--cert/--key` 时只在 POSIX 上准备权限并让 fnpack 直接签名 | 未签名任意；签名 Linux/POSIX |
 | smoke | 本机起 host + shim（TCP 模式）探测 UI/API/代理/注入 | 任意 |
@@ -67,6 +67,8 @@ python tools/fpk-build/verify_release.py --selftest
 | 官方应用图标 | Strata 源码 `app/desktop/src-tauri/icons/icon.png`（tag v0.2.35，512 RGBA） | 记录 sha256 到 `PAYLOAD-VERSION`；Pillow LANCZOS 生成 64/256 |
 
 任何一步失败即中止，不产出包。
+
+基准测试的四阶段补丁同时等待上一阶段连接关闭和引擎连续空闲，再启动下一阶段；只对忙、MTP 槽位冲突、临时服务或连接错误做有限重试，其他错误会带阶段名和原始原因结束任务，不会保存缺项结果。界面开始新运行时使用全新的任务 ID，不会把旧任务的完成或失败套到本次运行上。
 
 **重要——fnpack 的 manifest checksum**：fnpack 打包时会在 manifest 中写入
 `checksum = md5(app.tgz)`，fnOS 安装时校验该值。Windows 版 fnpack 把所有文件

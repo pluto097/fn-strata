@@ -340,6 +340,12 @@ ADDED_FILES: dict[str, str] = {
 }
 
 
+def remove_fnos_added_files(work: Path) -> None:
+    """Remove files a previous patch run added; git reset does not remove them."""
+    for rel in ADDED_FILES:
+        (work / "src" / rel).unlink(missing_ok=True)
+
+
 def _ensure_locale_strings(src: Path) -> None:
     loc = src / "locales"
     en_path, zh_path = loc / "ui-en.json", loc / "ui-zh.json"
