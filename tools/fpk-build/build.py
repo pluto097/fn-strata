@@ -704,11 +704,75 @@ def _verify_cards_binary(binary: Path, sample: Path) -> None:
                 raise BuildError(f"benchmark card renderer self-test produced an invalid PNG: {png.name}")
 
 
-def _extract_cards_binary(appimage: Path, dest: Path, sample: Path) -> None:
-    """Take only the official `strata-cards` helper out of the release AppImage."""
-    if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
-        raise BuildError("building the benchmark card payload requires Linux x86_64 "
-                         "(the official AppImage helper is extracted and run here)")
+def _previous_strata_version(version: str) -> str | None:
+    """The highest official Strata release strictly below `version` (None if unknown).
+
+    Used only as a cards-helper fallback when the pinned AppImage does not bundle
+    one (the v0.2.49 Linux AppImage ships an empty cards/ directory — upstream
+    packaging regression). Network or parse failures return None; they never
+    break a build on their own.
+    """
+    try:
+        raw = http_get("https://api.github.com/repos/Niko1221/Strata/releases?per_page=30")
+        releases = json.loads(raw.decode("utf-8"))
+    except (BuildError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(releases, list):
+        return None
+    try:
+        target = tuple(int(x) for x in version.split("."))
+    except ValueError:
+        return None
+    best: tuple[int, ...] | None = None
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name", "")).removeprefix("v")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", tag):
+            continue
+        parts = tuple(int(x) for x in tag.split("."))
+        if parts < target and (best is None or parts > best):
+            best = parts
+    return ".".join(str(x) for x in best) if best else None
+
+
+def _fetch_previous_appimage(version: str, *, allow_download: bool) -> Path | None:
+    """Download + checksum-verify the previous release's AppImage (cards fallback)."""
+    name = f"Strata-{version}-linux-x86_64.AppImage"
+    dest = CACHE_DIR / name
+    sums_path = version_meta_dir(version) / "SHA256SUMS.txt"
+    try:
+        if not sums_path.exists():
+            if not allow_download:
+                log(f"WARNING: SHA256SUMS for v{version} is not cached; cards fallback skipped")
+                return None
+            http_get(release_url(version, "SHA256SUMS.txt"), sums_path)
+        sums = vr.parse_sha256sums(sums_path.read_text(encoding="utf-8", errors="replace"))
+        expected = sums.get(name)
+        if not expected:
+            log(f"WARNING: {name} is not listed in its SHA256SUMS.txt; cards fallback skipped")
+            return None
+        if not dest.exists():
+            if not allow_download:
+                log(f"WARNING: {name} is not cached; cards fallback skipped")
+                return None
+            http_get(release_url(version, name), dest)
+        if not vr.verify_sha256(dest, expected):
+            log(f"WARNING: {name} SHA-256 mismatch; cards fallback skipped")
+            return None
+    except (BuildError, OSError) as exc:
+        log(f"WARNING: could not fetch {name} for the cards fallback ({exc})")
+        return None
+    return dest
+
+
+def _take_cards_helper(appimage: Path, dest: Path) -> bool:
+    """Copy the `strata-cards` helper out of an AppImage into dest.
+
+    Returns False when that AppImage does not bundle one (an extraction failure
+    is reported the same way, with a warning); more than one helper or a non-ELF
+    candidate stays a hard error — those mean the package is not what it claims.
+    """
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cards-extract-", dir=BUILD_DIR) as td:
         work = Path(td)
@@ -719,22 +783,24 @@ def _extract_cards_binary(appimage: Path, dest: Path, sample: Path) -> None:
             proc = subprocess.run([str(staged), "--appimage-extract"], cwd=work,
                                   capture_output=True, text=True, errors="replace", timeout=180)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise BuildError(f"could not extract the official AppImage: {exc}") from exc
+            log(f"WARNING: could not run {appimage.name} --appimage-extract ({exc})")
+            return False
         if proc.returncode != 0:
-            raise BuildError("could not extract the official AppImage: "
-                             f"{(proc.stderr or proc.stdout).strip()[-1000:]}")
+            log(f"WARNING: {appimage.name} extraction failed: "
+                f"{(proc.stderr or proc.stdout).strip()[-500:]}")
+            return False
         found = [p for p in work.rglob(CARDS_BINARY) if p.is_file() and not p.is_symlink()]
-        if len(found) != 1:
+        if len(found) > 1:
             raise BuildError(f"official AppImage must contain one {CARDS_BINARY} helper, found {len(found)}")
+        if not found:
+            return False
         helper = found[0]
         if helper.read_bytes()[:4] != b"\x7fELF":
             raise BuildError(f"official {CARDS_BINARY} is not a Linux ELF executable")
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(helper, dest)
         dest.chmod(0o755)
-    _verify_cards_binary(dest, sample)
-    log(f"benchmark card renderer: {CARDS_BINARY} (official AppImage) -> "
-        f"{dest.relative_to(REPO_ROOT)}")
+    return True
 
 
 def _stub_payload() -> None:
@@ -823,6 +889,9 @@ def stage_assemble(ctx: dict) -> None:
         log(f"payload: control {ctx['control_version']}")
         # 基准测试分享卡片需要上游桌面版随附的离线渲染器。只取这个独立程序，
         # 其余桌面壳和 AppImage 运行时都不进入 fnOS 包。
+        if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+            raise BuildError("building the benchmark card payload requires Linux x86_64 "
+                             "(the official AppImage helper is extracted and run here)")
         appimage = ctx.get("appimage_path") or (
             BUILD_DIR / "cache" / f"Strata-{ctx['version']}-linux-x86_64.AppImage")
         cards_sample = ctx["source_dir"] / "app" / "cards" / "samples" / "result.json"
@@ -830,7 +899,28 @@ def stage_assemble(ctx: dict) -> None:
         if not cards_sample.is_file() or not cards_licenses.is_dir():
             raise BuildError("pinned source is missing app/cards sample or license files")
         cards_dir = PAYLOAD_DIR / "cards"
-        _extract_cards_binary(Path(appimage), cards_dir / CARDS_BINARY, cards_sample)
+        helper_dest = cards_dir / CARDS_BINARY
+        ctx["cards_appimage"] = Path(appimage).name
+        if not _take_cards_helper(Path(appimage), helper_dest):
+            # 上游打包回归兜底：当前版本的官方 AppImage 没带渲染器（0.2.49 的
+            # cards/ 目录是空的）时，改用上一个正式版的 AppImage。渲染器是独立
+            # 程序，下面的自检用本版本源码自带的样例验证它确实能渲染。
+            prev = _previous_strata_version(str(ctx["version"]))
+            fallback = (_fetch_previous_appimage(prev, allow_download=not ctx.get("no_download"))
+                        if prev else None)
+            if fallback is not None and _take_cards_helper(fallback, helper_dest):
+                log(f"WARNING: the {ctx['version']} AppImage does not bundle {CARDS_BINARY} "
+                    f"(upstream packaging regression); taken from {fallback.name} instead")
+                ctx["cards_appimage"] = fallback.name
+            else:
+                raise BuildError(
+                    f"benchmark card renderer ({CARDS_BINARY}) is missing from the official "
+                    f"{Path(appimage).name}"
+                    + (f" and from the v{prev} fallback AppImage" if prev else "")
+                    + " — upstream packaging regression; the cards payload cannot be built")
+        _verify_cards_binary(helper_dest, cards_sample)
+        log(f"benchmark card renderer: {CARDS_BINARY} ({ctx['cards_appimage']}) -> "
+            f"{helper_dest.relative_to(REPO_ROOT)}")
         shutil.copytree(cards_licenses, cards_dir / "licenses")
         log("payload: cards (official renderer + third-party notices)")
         log("payload: harness (not included — agent sessions fall back "
@@ -843,6 +933,7 @@ def stage_assemble(ctx: dict) -> None:
             "node_digest": ctx.get("node_digest", ""),
             "control_sha256": ctx.get("control_sha256", ""),
             "cards_sha256": vr.sha256_file(cards_dir / CARDS_BINARY),
+            "cards_appimage": ctx.get("cards_appimage", ""),
         }
         (PAYLOAD_DIR / "payload-info.json").write_text(
             json.dumps(info, indent=2), encoding="utf-8")
@@ -909,6 +1000,7 @@ def stage_assemble(ctx: dict) -> None:
         f"control_sha256={info.get('control_sha256', 'unknown')}",
         f"node_sha256={info.get('node_digest', 'unknown')}",
         f"cards_sha256={info.get('cards_sha256', 'unknown')}",
+        f"cards_appimage={info.get('cards_appimage') or 'n/a'}",
         "app_icon_sha256=" + (
             "unknown" if ctx.get("stub")
             else vr.sha256_file(version_meta_dir(strata_version) / OFFICIAL_ICON_NAME)),

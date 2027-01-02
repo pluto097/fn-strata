@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import shutil
 import unittest
@@ -336,6 +337,28 @@ export function state() {
         self.assertEqual(modes["fn-strata/cards/strata-cards"], 0o755)
         self.assertEqual(modes["fn-strata/node/node"], 0o755)
         self.assertIn(hashlib.md5(outer_extract_app(fpk)).hexdigest(), manifest)
+
+    def test_previous_strata_version_picks_highest_official_release_below_target(self):
+        # The v0.2.49 AppImage ships an empty cards/ directory (upstream
+        # packaging regression); the build falls back to the previous release's
+        # AppImage. This picker must skip drafts, prereleases and malformed tags.
+        releases = json.dumps([
+            {"tag_name": "v0.2.50", "draft": False, "prerelease": False},
+            {"tag_name": "v0.3.0-rc1", "draft": False, "prerelease": True},
+            {"tag_name": "nightly", "draft": False, "prerelease": False},
+            {"tag_name": "v0.2.49", "draft": False, "prerelease": False},
+            {"tag_name": "v0.2.48", "draft": False, "prerelease": False},
+            {"tag_name": "v0.1.9", "draft": True, "prerelease": False},
+        ]).encode("utf-8")
+        with mock.patch.object(build, "http_get", return_value=releases):
+            self.assertEqual(build._previous_strata_version("0.2.49"), "0.2.48")
+            self.assertEqual(build._previous_strata_version("0.2.50"), "0.2.49")
+            # v0.1.9 is a draft and nothing else sorts below it → unknown.
+            self.assertIsNone(build._previous_strata_version("0.1.9"))
+        with mock.patch.object(build, "http_get", side_effect=build.BuildError("HTTP 403")):
+            self.assertIsNone(build._previous_strata_version("0.2.49"))
+        with mock.patch.object(build, "http_get", return_value=b"not json"):
+            self.assertIsNone(build._previous_strata_version("0.2.49"))
 
     def test_benchmark_reliability_patch_targets_stage_wait_retry_and_rerun(self):
         patch = build.PATCH_DIR / "benchmark-reliability.patch"
