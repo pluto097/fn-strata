@@ -280,6 +280,24 @@ export function state() {
             self.assertIn(rule, css)
         self.assertNotIn("overflow-x: hidden", css)
 
+    def test_folder_pick_patch_inserts_before_upstream_flow_without_touching_signature(self):
+        patch = next(p for p in ui_patches.TEXT_PATCHES
+                     if p[0] == "folder-pick: fnOS picker before the upstream chooser")
+        _label, rel, anchor, replacement = patch
+        self.assertEqual(rel, "lib/folder-pick.ts")
+        # v0.2.49 upstream hook: the function takes browse and opens with `let message`.
+        self.assertIn("browse?: FolderPrompt['browse']", anchor)
+        self.assertTrue(anchor.endswith("  let message = '';\n"))
+        # The fnOS branch must not add its own parameter (nothing passes one).
+        self.assertNotIn("title?: string", replacement)
+        # Insert-only patch: upstream declaration line first, upstream body start last.
+        lines = anchor.splitlines(keepends=True)
+        self.assertTrue(replacement.startswith(lines[0]))
+        self.assertTrue(replacement.endswith(lines[-1]))
+        inserted = replacement[len(lines[0]): -len(lines[-1])]
+        for fragment in ("hasFnosPicker()", "fnosPick(", "{ path: picked }", "{ cancelled: true }"):
+            self.assertIn(fragment, inserted)
+
     def test_previous_added_files_are_removed_before_reapplying(self):
         added = self.root / "src" / "lib" / "fnos-uuid.ts"
         added.parent.mkdir(parents=True)

@@ -119,7 +119,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           mkdir -p build
-          printf '%s\n' "Strata ${{ steps.target.outputs.version }}：修复专家模式下引擎设置“引擎标志”页文字换行异常、需要拖动横向滚动条才能查看内容的问题。" > build/changelog.txt
+          printf '%s\n' "Strata ${{ steps.target.outputs.version }}：跟随上游官方源码重打包（目录选择流程重构，路径输入对话框可直接浏览）；fnOS 目录选择器已适配新的共享选择入口，取消/回退行为不变。" > build/changelog.txt
 
       - name: Build fpk
         if: steps.check.outputs.skip != 'true'

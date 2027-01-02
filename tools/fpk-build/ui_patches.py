@@ -166,25 +166,29 @@ TEXT_PATCHES: list[tuple[str, str, str, str]] = [
         "import { ApiError, api } from './client';\n",
         "import { ApiError, api } from './client';\nimport { tr } from './i18n';\n",
     ),
+    # v0.2.49 upstream hook: postWithFolderFallback gained a `browse` parameter and
+    # now opens with `let message = '';`. Keep the upstream signature untouched and
+    # insert the fnOS branch ahead of it, so cancel stays final and the whole
+    # upstream flow (chooser, path entry, its own Browse button) remains as fallback.
     (
         "folder-pick: fnOS picker before the upstream chooser",
         "lib/folder-pick.ts",
         """\
-export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal): Promise<T | { cancelled: true }> {
-  try { return await api.post<T>(url, {}, signal); }
+export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal, browse?: FolderPrompt['browse']): Promise<T | { cancelled: true }> {
+  let message = '';
 """,
         """\
-export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal, title?: string): Promise<T | { cancelled: true }> {
+export async function postWithFolderFallback<T>(url: string, signal?: AbortSignal, browse?: FolderPrompt['browse']): Promise<T | { cancelled: true }> {
   if (hasFnosPicker()) {
     let picked: string | null | undefined;
-    try { picked = await fnosPick({ title: title ?? tr('Choose a folder on the NAS') }); }
+    try { picked = await fnosPick({ title: tr('Choose a folder on the NAS') }); }
     catch { picked = undefined; }
     // fnOS: pick in this browser and give the host an absolute NAS path.
     // Cancel is final; an unavailable/failed bridge falls through to Strata's own flow.
     if (signal?.aborted || picked === null) return { cancelled: true };
     if (picked) return await api.post<T>(url, { path: picked }, signal);
   }
-  try { return await api.post<T>(url, {}, signal); }
+  let message = '';
 """,
     ),
     (

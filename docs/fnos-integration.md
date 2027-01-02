@@ -433,9 +433,10 @@ fnOS ≥1.2.1200 支持向导变量（`service_port=${wizard_port}` + `wizard/in
 选择目录的共享函数上，模型导入的两个页面也由同一个 hook 覆盖：
 
 1. **`lib/folder-pick.ts`**（3 处）：补上 `tr` import；把
-   `postWithFolderFallback(url, signal?, title?)` 开头改为有桥先试 SDK 选目录，
-   选中后用同一个 `signal` `api.post(url, { path })`，取消直接返回取消；无桥或
-   SDK reject 才落回官方宿主选择器/路径输入流程。文件尾部新增
+   `postWithFolderFallback(url, signal?, browse?)`（0.2.49 起上游新增 `browse` 参数，
+   签名保持原样不动）开头改为有桥先试 SDK 选目录，选中后用同一个 `signal`
+   `api.post(url, { path })`，取消直接返回取消；无桥或 SDK reject 才落回官方宿主
+   选择器/路径输入流程（含上游自带的 Browse 按钮）。文件尾部新增
    `__FNOS_PICK_DIR__` 声明、`hasFnosPicker`、`fnosPick`、`fnosChooseFolder`
    （`null`=取消，`undefined`=无桥/失败）。聊天文件夹、工作区、技能预览因此自动接入，
    不再单独补丁 `chat-folder.ts`、`store.ts`、`ChatDownloadReview.tsx`。
